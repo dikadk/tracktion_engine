@@ -1202,6 +1202,8 @@ public:
         return activeNoteList;
     }
 
+    void requestRelaunchSync() { relaunchSyncPending = true; }
+
     void processSection (MidiMessageArray& destBuffer, choc::buffer::FrameCount numSamples,
                          BeatRange sectionEditBeatRange,
                          TimeRange sectionEditTimeRange,
@@ -1259,7 +1261,7 @@ public:
             shouldSendNoteOffsForNotesNoLongerPlaying = false;
         }
 
-        if (! isContiguousWithPreviousBlock
+        if (relaunchSyncPending || ! isContiguousWithPreviousBlock
             || blockStartBeatRelativeToClip <= 0.00001_bd)
         {
             MidiNodeHelpers::createNoteOffs (*activeNoteList,
@@ -1270,7 +1272,8 @@ public:
 
             // Only create messages at clip start, otherwise use the existing note state
             // This prevents notes from retriggering when the step clip content is modified during playback
-            shouldCreateMessagesForTime = blockStartBeatRelativeToClip <= 0.00001_bd;
+            shouldCreateMessagesForTime = relaunchSyncPending || blockStartBeatRelativeToClip <= 0.00001_bd;
+            relaunchSyncPending = false;
         }
 
         if (shouldCreateMessagesForTime)
@@ -1385,6 +1388,7 @@ private:
     bool initialised = false;
 
     bool shouldCreateMessagesForTime = false, shouldSendNoteOffsForNotesNoLongerPlaying = false;
+    bool relaunchSyncPending = false;
     juce::Array<juce::MidiMessage> controllerMessagesScratchBuffer;
 };
 
@@ -1440,6 +1444,10 @@ void LoopingMidiNode::setDynamicOffsetBeats (BeatDuration newOffset)
         return;
 
     (*dynamicOffsetBeats) = newOffset;
+    // A launcher restart can begin a fraction of a beat into its first block.
+    // Reset the event cursor even when the relative position is slightly positive.
+    if (generatorAndNoteList)
+        generatorAndNoteList->requestRelaunchSync();
 }
 
 void LoopingMidiNode::killActiveNotes (MidiMessageArray& dest, double timestampForNoteOffs)
