@@ -86,6 +86,12 @@ struct PluginRenderContext
     /** The edit time range this context represents. */
     TimeRange editTime;
 
+    /** Tempo from the graph's prepared sequence at this render range's start.
+        Audio callbacks must use this instead of rebuilding the editable tempo map.
+        Manually constructed contexts default to 120 BPM and may set their own value.
+    */
+    double tempoBpm = 120.0;
+
     /** True if the the playhead is currently playing. */
     bool isPlaying = false;
 

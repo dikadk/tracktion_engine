@@ -300,9 +300,6 @@ auto LaunchHandle::advance (const SyncRange& syncRange) -> SplitStatus
                             splitStatus.playStartTime2  = splitStatus.range2.getStart();
                             splitStatus.isSplit         = true;
 
-                            assert (! splitStatus.range1.isEmpty());
-                            assert (! splitStatus.range2.isEmpty());
-
                             if (cs)
                                 previouslyPlayedRange.store (BeatRange (cs->startBeat, cs->duration));
 
@@ -379,9 +376,6 @@ auto LaunchHandle::advance (const SyncRange& syncRange) -> SplitStatus
                         splitStatus.playStartTime2  = std::nullopt;
                         splitStatus.isSplit         = true;
 
-                        assert(! splitStatus.range1.isEmpty());
-                        assert(! splitStatus.range2.isEmpty());
-
                         if (cs)
                             previouslyPlayedRange.store (BeatRange (cs->startBeat, cs->duration));
 
@@ -415,6 +409,25 @@ auto LaunchHandle::advance (const SyncRange& syncRange) -> SplitStatus
     else
     {
         continuePlayingOrStopped();
+    }
+
+    // The monotonic and Edit clocks can have different magnitudes after a tempo change or
+    // relocate. A positive split length on one clock can round to zero on the other. Keep
+    // only the representable segment, including its play/stop state, instead of aborting
+    // or passing an empty sub-block to the graph.
+    if (splitStatus.isSplit && (splitStatus.range1.isEmpty() || splitStatus.range2.isEmpty()))
+    {
+        if (splitStatus.range1.isEmpty())
+        {
+            splitStatus.range1 = splitStatus.range2;
+            splitStatus.playing1 = splitStatus.playing2;
+            splitStatus.playStartTime1 = splitStatus.playStartTime2;
+        }
+
+        splitStatus.range2 = {};
+        splitStatus.playing2 = false;
+        splitStatus.playStartTime2 = std::nullopt;
+        splitStatus.isSplit = false;
     }
 
     return splitStatus;

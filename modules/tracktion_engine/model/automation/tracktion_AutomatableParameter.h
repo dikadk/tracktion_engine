@@ -78,6 +78,11 @@ public:
     // should be called to change a parameter when a user is actively moving it
     void setParameter (float value, juce::NotificationType);
     void setNormalisedParameter (float value, juce::NotificationType);
+    /** Mrpbm patch: a momentary performance change (Live FX). Updates the live value and its
+        attached property like setParameter(dontSendNotification), but records nothing in the
+        UndoManager, moves no automation point and writes no automation. The caller restores the
+        previous value when the performance ends. Message thread only. */
+    void setParameterWithoutUndo (float value);
     void updateToFollowCurve (TimePosition);
 
     /** Call to indicate this parameter is about to be changed. */
@@ -258,6 +263,7 @@ protected:
     mutable std::atomic<int> numActiveAutomationSources { 0 };
     std::atomic<bool> isRecording { false };
     bool updateParametersRecursionCheck = false;
+    bool writingWithoutUndo = false;  // Mrpbm patch: set only during setParameterWithoutUndo
     AsyncCaller parameterChangedCaller { [this] { listeners.call (&Listener::currentValueChanged, *this); } };
     int gestureCount = 0;
 

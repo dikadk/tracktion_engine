@@ -31,9 +31,57 @@ public:
         runBasicLauchHandleTests();
         runQuantisedLauchHandleTests();
         legatoLauchHandleTests();
+        runRoundedBoundaryTests();
     }
 
 private:
+    void runRoundedBoundaryTests()
+    {
+        beginTest ("Clock rounding at queued launch and stop boundaries");
+
+        for (const bool atStart : { true, false })
+        {
+            for (const bool isStop : { false, true })
+            {
+                LaunchHandle handle;
+                SyncRange range;
+                range.start.monotonicBeat.v = 8_bp;
+                range.end.monotonicBeat.v = BeatPosition::fromBeats (8.01);
+                range.start.beat = 32_bp;
+                range.end.beat = BeatPosition::fromBeats (32.01);
+
+                if (isStop)
+                {
+                    handle.play ({});
+                    auto previous = range;
+                    previous.start.monotonicBeat.v = 7_bp;
+                    previous.end.monotonicBeat.v = 8_bp;
+                    previous.start.beat = 31_bp;
+                    previous.end.beat = 32_bp;
+                    handle.advance (previous);
+                }
+
+                const MonotonicBeat position { BeatPosition::fromBeats (
+                    atStart ? std::nextafter (8.0, 9.0) : std::nextafter (8.01, 8.0)) };
+                if (isStop)
+                    handle.stop (position);
+                else
+                    handle.play (position);
+
+                const auto result = handle.advance (range);
+                expect (! result.isSplit);
+                expect (result.range1 == getBeatRange (range));
+                expect (result.playing1 == (isStop ? ! atStart : atStart));
+                expect (result.range2.isEmpty());
+                expect (! result.playing2);
+                expect (! result.playStartTime2);
+                expect (! handle.getQueuedStatus());
+                expect (handle.getPlayingStatus() == (isStop ? LaunchHandle::PlayState::stopped
+                                                            : LaunchHandle::PlayState::playing));
+            }
+        }
+    }
+
     void runBasicLauchHandleTests()
     {
         beginTest ("Non-quantised launching");

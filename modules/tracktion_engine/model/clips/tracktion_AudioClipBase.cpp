@@ -1568,7 +1568,9 @@ LaunchQuantisation* AudioClipBase::getLaunchQuantisation()
 FollowActions* AudioClipBase::getFollowActions()
 {
     if (! followActions)
-        followActions = std::make_unique<FollowActions> (state.getOrCreateChildWithName (IDs::FOLLOWACTIONS, getUndoManager()), getUndoManager());
+        // Mrpbm patch: the lazily created empty container is not a musical edit; creating it
+        // without Undo keeps it out of the history (it only appends, so no recorded index shifts).
+        followActions = std::make_unique<FollowActions> (state.getOrCreateChildWithName (IDs::FOLLOWACTIONS, nullptr), getUndoManager());
 
     return followActions.get();
 }

@@ -870,6 +870,8 @@ struct AutomatableParameter::AttachedValue  : public juce::AsyncUpdater
 
     virtual void setValue (float v) = 0;
     virtual float getValue() = 0;
+    /** The value getValue() would return after the parameter stored v (Mrpbm patch). */
+    virtual float toStoredValue (float v) const = 0;
     virtual float getDefault() = 0;
     virtual void detach (juce::ValueTree::Listener*) = 0;
     virtual bool updateIfMatches (juce::ValueTree&, const juce::Identifier&) = 0;
@@ -888,6 +890,7 @@ struct AutomatableParameter::AttachedFloatValue : public AutomatableParameter::A
 
     void handleAsyncUpdate() override               { value.setValue (parameter.currentValue, nullptr); }
     float getValue() override                       { return value; }
+    float toStoredValue (float v) const override    { return v; }
     void setValue (float v) override                { value = v; }
     float getDefault() override                     { return value.getDefault(); }
     void detach (juce::ValueTree::Listener* l) override   { value.getValueTree().removeListener (l); }
@@ -920,6 +923,7 @@ struct AutomatableParameter::AttachedIntValue : public AutomatableParameter::Att
 
     void handleAsyncUpdate() override               { value.setValue (juce::roundToInt (parameter.getCurrentValue()), nullptr); }
     float getValue() override                       { return (float) value.get(); }
+    float toStoredValue (float v) const override    { return (float) juce::roundToInt (v); }
     void setValue (float v) override                { value = juce::roundToInt (v); }
     float getDefault() override                     { return (float) value.getDefault(); }
     void detach (juce::ValueTree::Listener* l) override   { value.getValueTree().removeListener (l); }
@@ -952,6 +956,7 @@ struct AutomatableParameter::AttachedBoolValue : public AutomatableParameter::At
 
     void handleAsyncUpdate() override                     { value.setValue (parameter.currentValue != 0.0f, nullptr); }
     float getValue() override                             { return value; }
+    float toStoredValue (float v) const override          { return v != 0 ? 1.0f : 0.0f; }
     void setValue (float v) override                      { value = v != 0 ? true : false; }
     float getDefault() override                           { return value.getDefault() ? 1.0f : 0.0f; }
     void detach (juce::ValueTree::Listener* l) override   { value.getValueTree().removeListener (l); }
@@ -1234,6 +1239,35 @@ void AutomatableParameter::valueTreePropertyChanged (juce::ValueTree& v, const j
         // N.B. we shouldn't call attachedValue->updateParameterFromValue here as this
         // will set the base value of the parameter. The change in property could be due
         // to a Modifier or automation change so we don't want to force that to be the base value
+
+        // Mrpbm patch: when no curve point or modifier source drives this parameter and no stale
+        // modifier offset remains, the attached property is the only source of the value. An
+        // external write (Undo/Redo, a direct CachedValue write) must then reach the live
+        // parameter, or the DSP, API and UI keep the old value while the tree shows the new one.
+        // This never writes the tree, the UndoManager, the curve or the ParameterChangeHandler,
+        // and does not call parameterChanged listeners. Our own echo writes compare equal.
+        auto* mm = juce::MessageManager::getInstanceWithoutCreating();
+
+        if (! isAutomationActive()
+            && currentModifierValue.load() == 0.0f
+            && mm != nullptr && mm->currentThreadHasLockedMessageManager())
+        {
+            if (attachedValue->getValue() != attachedValue->toStoredValue (currentValue.load()))
+            {
+                auto newValue = snapToState (getValueRange().clipValue (attachedValue->getValue()));
+
+                if (newValue != currentValue.load())
+                {
+                    attachedValue->cancelPendingUpdate();
+                    currentParameterValue = newValue;
+                    currentBaseValue = newValue;
+                    currentValue = newValue;
+                    parameterChanged (newValue, false);
+                    parameterChangedCaller.triggerAsyncUpdate();
+                }
+            }
+        }
+
         listeners.call (&Listener::currentValueChanged, *this);
     }
 }
@@ -1414,7 +1448,7 @@ void AutomatableParameter::setParameterValue (float value, bool isFollowingCurve
 
             curveHasChanged();
 
-            if (auto epc = ed.getTransport().getCurrentPlaybackContext())
+            if (auto epc = writingWithoutUndo ? nullptr : ed.getTransport().getCurrentPlaybackContext())
             {
                 if (! epc->isDragging())
                 {
@@ -1445,7 +1479,10 @@ void AutomatableParameter::setParameterValue (float value, bool isFollowingCurve
             if (attachedValue != nullptr)
             {
                 attachedValue->cancelPendingUpdate();
-                attachedValue->setValue (value);
+                if (writingWithoutUndo)
+                    attachedValue->handleAsyncUpdate();  // writes currentValue with no UndoManager
+                else
+                    attachedValue->setValue (value);
             }
         }
 
@@ -1454,6 +1491,14 @@ void AutomatableParameter::setParameterValue (float value, bool isFollowingCurve
             parameterChangedCaller.triggerAsyncUpdate();
         }
     }
+}
+
+void AutomatableParameter::setParameterWithoutUndo (float value)
+{
+    TRACKTION_ASSERT_MESSAGE_THREAD
+    const juce::ScopedValueSetter<bool> scope (writingWithoutUndo, true);
+    currentParameterValue = value;
+    setParameterValue (value, false);
 }
 
 void AutomatableParameter::setParameter (float value, juce::NotificationType nt)

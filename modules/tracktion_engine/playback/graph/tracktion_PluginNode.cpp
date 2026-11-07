@@ -284,13 +284,20 @@ void PluginNode::initialisePlugin (double sampleRateToUse, int blockSizeToUse)
 
 PluginRenderContext PluginNode::getPluginRenderContext (TimeRange editTime, juce::AudioBuffer<float>& destBuffer)
 {
-    return { &destBuffer,
+    PluginRenderContext context { &destBuffer,
              juce::AudioChannelSet::canonicalChannelSet (destBuffer.getNumChannels()),
              0, destBuffer.getNumSamples(),
              &midiMessageArray, 0.0,
              editTime + automationAdjustmentTime,
              playHeadState.playHead.isPlaying(), playHeadState.playHead.isUserDragging(),
              isRendering, canProcessBypassed };
+    if (const auto* preparedPosition = getProcessState().getTempoSequencePosition())
+    {
+        auto position = *preparedPosition;
+        position.set (context.editTime.getStart());
+        context.tempoBpm = position.getTempo();
+    }
+    return context;
 }
 
 void PluginNode::replaceLatencyProcessorIfPossible (NodeGraph* nodeGraphToReplace)
