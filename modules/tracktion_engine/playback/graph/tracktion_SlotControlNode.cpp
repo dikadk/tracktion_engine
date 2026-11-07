@@ -87,16 +87,28 @@ void SlotControlNode::prepareToPlay (const tracktion::graph::PlaybackInitialisat
     for (auto& i : orderedNodes)
         i->initialise (info2);
 
+    auto* oldNode = info.nodeGraphToReplace != nullptr
+                        ? findNodeWithID<SlotControlNode> (*info.nodeGraphToReplace, (size_t) slotID.getRawID())
+                        : nullptr;
+
+    // Mrpbm patch: a graph rebuild (every step or velocity edit during playback rebuilds it) is not a
+    // relaunch. Carry the play state and the clip offset over from the replaced node; otherwise the new node
+    // treats its first block as a fresh launch (forced playhead jump, offset push, relaunch sync) and the
+    // clip's sounding notes are cut and retriggered.
+    if (oldNode != nullptr)
+    {
+        wasPlaying = oldNode->wasPlaying;
+        lastOffset = oldNode->lastOffset;
+    }
+
     // Find the lastSamples
     const auto numChans = static_cast<size_t> (getNodeProperties().numberOfChannels);
 
     if (numChans == 0)
         return;
 
-    if (auto oldGraph = info.nodeGraphToReplace)
-        if (auto oldNode = findNodeWithID<SlotControlNode> (*oldGraph, (size_t) slotID.getRawID()))
-            if (oldNode->lastSamples && oldNode->lastSamples->size() == numChans)
-                lastSamples = oldNode->lastSamples;
+    if (oldNode != nullptr && oldNode->lastSamples && oldNode->lastSamples->size() == numChans)
+        lastSamples = oldNode->lastSamples;
 
     if (lastSamples)
         return;
@@ -255,7 +267,20 @@ void SlotControlNode::processSplitSection (ProcessContext& pc, LaunchHandle::Spl
         const auto endBeat    = editBeatRange.getStart() + editBeatRange.getLength() * proportion.getEnd();
         const auto startTime  = editTimeRange.getStart() + editTimeRange.getLength() * proportion.getStart();
         const auto endTime    = editTimeRange.getStart() + editTimeRange.getLength() * proportion.getEnd();
+
+        // The section's nodes timestamp MIDI from the section start, but this node's MIDI
+        // output is block-relative like every other node output. Shift only the events this
+        // section added; a mid-block launch would otherwise sound startFrame samples early.
+        const auto firstSectionMidiEvent = pc.buffers.midi.size();
         processSection (subSection, { startBeat, endBeat }, { startTime, endTime }, section, isPlaying, playStartTime);
+
+        if (startFrame > 0)
+        {
+            const auto sectionStartSeconds = static_cast<double> (startFrame) / getSampleRate();
+
+            for (int i = firstSectionMidiEvent; i < pc.buffers.midi.size(); ++i)
+                pc.buffers.midi[i].addToTimeStamp (sectionStartSeconds);
+        }
     };
 
     auto processSubSection = [this, &processPart, gateSongOneShot] (auto section, bool isPlaying, auto playStartTime)
@@ -307,8 +332,11 @@ void SlotControlNode::processSection (ProcessContext& pc, BeatRange editBeatRang
 
     if (! isPlaying)
     {
+        juce::ignoreUnused (editTimeRange);
+
+        // Section-relative, like the section's node output; processSplitSection rebases it.
         if (wasPlaying != isPlaying)
-            processStop (pc, (editTimeRange.getStart() - getEditTimeRange().getStart()).inSeconds());
+            processStop (pc, 0.0);
         else
             pc.buffers.audio.clear();
 
@@ -359,7 +387,9 @@ void SlotControlNode::processSection (ProcessContext& pc, BeatRange editBeatRang
     auto sourceBuffers = input->getProcessedOutput();
     assert (sourceBuffers.audio.size == pc.buffers.audio.size);
     copyIfNotAliased (pc.buffers.audio, sourceBuffers.audio);
-    pc.buffers.midi.copyFrom (sourceBuffers.midi);
+    // Append: a split block's earlier section has already written its events here
+    // (Node::process clears this buffer once per block).
+    pc.buffers.midi.mergeFrom (sourceBuffers.midi);
 
     // Update last samples
     if (lastSamples)
