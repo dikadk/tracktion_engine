@@ -155,7 +155,23 @@ void SlotControlNode::process (ProcessContext& pc)
             if (auto playedMonotonicRange = launchHandle->getPlayedMonotonicRange())
             {
                 const auto blockRange = MonotonicBeatRange { { syncRange.start.monotonicBeat.v, syncRange.end.monotonicBeat.v } };
-                const auto stopPoint = MonotonicBeat { playedMonotonicRange->v.getStart() + *effectiveStopDuration };
+                auto stopPoint = MonotonicBeat { playedMonotonicRange->v.getStart() + *effectiveStopDuration };
+
+                // Mrpbm patch: a follow action can be switched on after the clip has already been looping for a
+                // while (graph rebuild with a new stop duration). The first stop point is then long past and would
+                // never be inside a block again, so the clip would loop forever. Use the latest loop boundary
+                // of the current play that is not after this block's end instead.
+                if (! songMode && clipLoops && effectiveStopDuration->inBeats() > 0.0
+                    && stopPoint.v < blockRange.v.getStart()
+                    && launchHandle->getPlayingStatus() == LaunchHandle::PlayState::playing
+                    && ! launchHandle->getQueuedStatus())
+                {
+                    const auto length = effectiveStopDuration->inBeats();
+                    const auto playedFor = blockRange.v.getEnd().inBeats() - playedMonotonicRange->v.getStart().inBeats();
+                    const auto numLengths = std::floor (playedFor / length);
+                    stopPoint = MonotonicBeat { BeatPosition::fromBeats (playedMonotonicRange->v.getStart().inBeats()
+                                                                           + numLengths * length) };
+                }
 
                 if (blockRange.v.contains (stopPoint.v))
                 {
