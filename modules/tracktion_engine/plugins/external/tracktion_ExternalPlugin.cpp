@@ -1945,7 +1945,9 @@ void ExternalPlugin::valueTreePropertyChanged (juce::ValueTree& v, const juce::I
 {
     if (v == state && id == IDs::layout)
     {
-        if (isFlushingLayoutToState)
+        // Mrpbm patch: a removed layout (undoing the flush that first wrote it) carries no layout to apply. Reading it
+        // as the default layout re-laid the buses, which freed the playback context and stopped the transport.
+        if (isFlushingLayoutToState || ! v.hasProperty (IDs::layout))
             return;
 
         if (auto ap = getAudioPluginInstance())
