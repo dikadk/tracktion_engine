@@ -11,6 +11,21 @@
 namespace tracktion { inline namespace engine
 {
 
+/** Optional zero-latency audio-only master insert. The master list uses a
+    separate instance per stage and graph, with no additional MIDI routing.
+*/
+struct PostMasterProcessorProvider
+{
+    struct Processor
+    {
+        virtual ~Processor() = default;
+        virtual void process (juce::AudioBuffer<float>&, bool enabled, bool discontinuity) noexcept = 0;
+    };
+
+    virtual ~PostMasterProcessorProvider() = default;
+    virtual std::unique_ptr<Processor> createMasterProcessor (double sampleRate) = 0;
+};
+
 struct PluginCreationInfo
 {
     PluginCreationInfo (const PluginCreationInfo&) = default;

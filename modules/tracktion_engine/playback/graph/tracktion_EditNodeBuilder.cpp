@@ -362,8 +362,16 @@ namespace
 //==============================================================================
 std::unique_ptr<tracktion::graph::Node> createNodeForTrack (Track&, const CreateNodeParams&);
 
+struct MasterInsert
+{
+    Plugin* plugin = nullptr;
+    PostMasterProcessorProvider* provider = nullptr;
+    Plugin* precedingPlugin = nullptr;
+};
+
 std::unique_ptr<tracktion::graph::Node> createPluginNodeForList (PluginList&, const TrackMuteState*, std::unique_ptr<Node>,
-                                                                 tracktion::graph::PlayHeadState&, const CreateNodeParams&);
+                                                                 tracktion::graph::PlayHeadState&, const CreateNodeParams&,
+                                                                 MasterInsert* insert = nullptr);
 
 std::unique_ptr<tracktion::graph::Node> createPluginNodeForTrack (Track&, TrackMuteState&, std::unique_ptr<Node>,
                                                                  tracktion::graph::PlayHeadState&, const CreateNodeParams&);
@@ -1277,12 +1285,29 @@ std::unique_ptr<tracktion::graph::Node> createNodeForRackInstance (RackInstance&
 }
 
 std::unique_ptr<tracktion::graph::Node> createPluginNodeForList (PluginList& list, const TrackMuteState* trackMuteState, std::unique_ptr<Node> node,
-                                                                 tracktion::graph::PlayHeadState& playHeadState, const CreateNodeParams& params)
+                                                                 tracktion::graph::PlayHeadState& playHeadState, const CreateNodeParams& params,
+                                                                 MasterInsert* insert)
 {
+    const auto* listInput = node.get();
+
     for (auto p : list)
     {
         if (! params.forRendering && p->isFrozen())
             continue;
+
+        // Fuse the last eligible audio-only insert into the preceding master
+        // plugin. Never attach to a track or a shared input outside this list.
+        if (insert != nullptr)
+            if (auto* provider = dynamic_cast<PostMasterProcessorProvider*> (p))
+            {
+                if (! p->isDisabled() && (p->isEnabled() || params.includeBypassedPlugins))
+                {
+                    auto* preceding = node.get() != listInput ? dynamic_cast<PluginNode*> (node.get()) : nullptr;
+                    *insert = { p, provider, preceding != nullptr ? &preceding->getPlugin() : nullptr };
+                }
+
+                continue;
+            }
 
         if (auto meterPlugin = dynamic_cast<LevelMeterPlugin*> (p))
         {
@@ -1776,15 +1801,45 @@ std::unique_ptr<tracktion::graph::Node> createMasterPluginsNode (Edit& edit,
     node = createModifierNodeForList (masterModList, Modifier::ProcessingPosition::preFX,
                                       nullptr, std::move (node), playHeadState, params);
 
-    node = createPluginNodeForList (edit.getMasterPluginList(), nullptr, std::move (node), playHeadState, params);
+    MasterInsert insert;
+    node = createPluginNodeForList (edit.getMasterPluginList(), nullptr, std::move (node), playHeadState, params, &insert);
 
     node = createModifierNodeForList (tempoModList, Modifier::ProcessingPosition::postFX,
                                       nullptr, std::move (node), playHeadState, params);
     node = createModifierNodeForList (masterModList, Modifier::ProcessingPosition::postFX,
                                       nullptr, std::move (node), playHeadState, params);
 
-    if (auto masterVolPlugin = edit.getMasterVolumePlugin())
+    auto masterVolPlugin = edit.getMasterVolumePlugin();
+
+    if (masterVolPlugin != nullptr)
         node = createNodeForPlugin (*masterVolPlugin, nullptr, std::move (node), params);
+
+    if (insert.provider != nullptr)
+    {
+        // A sidechain may have replaced the preceding branch. Resolve only
+        // retained nodes after the fader and its inputs have been built.
+        auto* fader = dynamic_cast<PluginNode*> (node.get());
+
+        if (fader != nullptr && &fader->getPlugin() != masterVolPlugin.get())
+            fader = nullptr;
+
+        auto* source = fader;
+
+        if (insert.precedingPlugin != nullptr)
+            tracktion::graph::visitNodes (*node, [&] (Node& candidate)
+            {
+                if (auto* n = dynamic_cast<PluginNode*> (&candidate); n != nullptr && &n->getPlugin() == insert.precedingPlugin)
+                    source = n;
+            }, true);
+
+        if (source != nullptr)
+        {
+            source->setMasterInput (*insert.plugin, *insert.provider, params.sampleRate);
+
+            if (fader != nullptr)
+                fader->setMasterOutput (*source, *insert.provider, params.sampleRate);
+        }
+    }
 
     return node;
 }

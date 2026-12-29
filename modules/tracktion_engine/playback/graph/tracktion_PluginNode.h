@@ -49,6 +49,11 @@ public:
     //==============================================================================
     Plugin& getPlugin()                                 { return *plugin; }
 
+    // The fader owns its upstream chain. A missing list anchor puts both
+    // stages on the fader, on opposite sides of its automated gain.
+    void setMasterInput (Plugin&, PostMasterProcessorProvider&, double sampleRate);
+    void setMasterOutput (PluginNode& source, PostMasterProcessorProvider&, double sampleRate);
+
     tracktion::graph::NodeProperties getNodeProperties() override;
     std::vector<Node*> getDirectInputNodes() override   { return { input.get() }; }
     bool isReadyToProcess() override                    { return input->hasProcessed(); }
@@ -65,6 +70,18 @@ private:
     const TrackMuteState* trackMuteState = nullptr;
     tracktion::graph::PlayHeadState& playHeadState;
     bool isRendering = false;
+
+    struct MasterInput
+    {
+        Plugin::Ptr plugin;
+        std::unique_ptr<PostMasterProcessorProvider::Processor> processor;
+        bool enabled = false;
+    };
+
+    std::unique_ptr<MasterInput> masterInput;
+    MasterInput* masterSource = nullptr;
+    std::unique_ptr<PostMasterProcessorProvider::Processor> masterOutput;
+    void processMasterInput (choc::buffer::ChannelArrayView<float>) noexcept;
 
     bool isInitialised = false;
     double sampleRate = 44100.0;

@@ -142,6 +142,30 @@ void PluginNode::preProcess (choc::buffer::FrameCount, juce::Range<int64_t>)
         setBufferViewToUse (input.get(), input->getProcessedOutput().audio);
 }
 
+void PluginNode::setMasterInput (Plugin& owner, PostMasterProcessorProvider& provider, double rate)
+{
+    masterInput = std::make_unique<MasterInput>();
+    masterInput->plugin = &owner;
+    masterInput->processor = provider.createMasterProcessor (rate);
+}
+
+void PluginNode::setMasterOutput (PluginNode& source, PostMasterProcessorProvider& provider, double rate)
+{
+    masterSource = source.masterInput.get();
+    masterOutput = provider.createMasterProcessor (rate);
+}
+
+void PluginNode::processMasterInput (choc::buffer::ChannelArrayView<float> audio) noexcept
+{
+    masterInput->enabled = masterInput->plugin->isEnabled();
+
+    if (audio.getNumChannels() >= 1 && audio.getNumChannels() <= 2)
+    {
+        auto buffer = toAudioBuffer (audio);
+        masterInput->processor->process (buffer, masterInput->enabled, playHeadState.didPlayheadJump());
+    }
+}
+
 void PluginNode::process (ProcessContext& pc)
 {
     auto inputBuffers = input->getProcessedOutput();
@@ -168,6 +192,9 @@ void PluginNode::process (ProcessContext& pc)
     if (numInputChannelsToCopy > 0)
         tracktion::graph::copyIfNotAliased (outputAudioView.getFirstChannels (numInputChannelsToCopy),
                                             inputAudioBlock.getFirstChannels (numInputChannelsToCopy));
+
+    if (masterInput && masterSource == masterInput.get())
+        processMasterInput (outputAudioView);
 
     // Init block
     auto subBlockSize = subBlockSizeToUse < 0 ? blockNumSamples
@@ -231,6 +258,10 @@ void PluginNode::process (ProcessContext& pc)
                                                                            blockTimeRange.getStart() + toDuration (subBlockTimeRange.getEnd()) },
                                                                          outputAudioBuffer));
 
+        if (masterOutput && outputAudioBuffer.getNumChannels() >= 1 && outputAudioBuffer.getNumChannels() <= 2)
+            masterOutput->process (outputAudioBuffer, masterSource->enabled,
+                                   subBlockNum == 0 && playHeadState.didPlayheadJump());
+
         // Then copy the buffers to the outputs
         if (subBlockNum == 0)
             outputBuffers.midi.swapWith (midiMessageArray);
@@ -270,6 +301,9 @@ void PluginNode::process (ProcessContext& pc)
 
     // Some plugins flake and add NaNs so zero these out to avoid killing all the audio downstream
     sanitise (outputAudioView);
+
+    if (masterInput && masterSource != masterInput.get())
+        processMasterInput (outputAudioView);
 }
 
 //==============================================================================
