@@ -40,6 +40,8 @@ public:
     AutomationCurve& getCurve() const noexcept;
 
     void attachToCurrentValue (juce::CachedValue<float>&);
+    /** Keeps the attached manual value intact while automation drives getCurrentValue(). */
+    void attachToExplicitValue (juce::CachedValue<float>&);
     void attachToCurrentValue (juce::CachedValue<int>&);
     void attachToCurrentValue (juce::CachedValue<bool>&);
     void updateFromAttachedValue();

@@ -26,6 +26,16 @@ struct PostMasterProcessorProvider
     virtual std::unique_ptr<Processor> createMasterProcessor (double sampleRate) = 0;
 };
 
+/** Opt-in for MIDI generators that require unsliced timestamps and own notes
+    across blocks. Only preparation and the audio-side bypass edge use this API.
+*/
+struct WholeBlockMidiProcessor
+{
+    virtual ~WholeBlockMidiProcessor() = default;
+    virtual int getMidiBufferCapacity (int blockSize) const noexcept = 0;
+    virtual void flushBypassedMidi (MidiMessageArray&, const MidiMessageArray&) noexcept = 0;
+};
+
 struct PluginCreationInfo
 {
     PluginCreationInfo (const PluginCreationInfo&) = default;

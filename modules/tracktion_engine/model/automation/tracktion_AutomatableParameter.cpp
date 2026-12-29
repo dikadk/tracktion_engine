@@ -878,6 +878,7 @@ struct AutomatableParameter::AttachedValue  : public juce::AsyncUpdater
     virtual void updateParameterFromValue() = 0;
 
     AutomatableParameter& parameter;
+    bool followAutomation = true;
 };
 
 struct AutomatableParameter::AttachedFloatValue : public AutomatableParameter::AttachedValue
@@ -1308,6 +1309,12 @@ void AutomatableParameter::attachToCurrentValue (juce::CachedValue<float>& v)
     v.getValueTree().addListener (this);
 }
 
+void AutomatableParameter::attachToExplicitValue (juce::CachedValue<float>& v)
+{
+    attachToCurrentValue (v);
+    attachedValue->followAutomation = false;
+}
+
 void AutomatableParameter::attachToCurrentValue (juce::CachedValue<int>& v)
 {
     currentParameterValue = currentValue = (float) v.get();
@@ -1438,7 +1445,7 @@ void AutomatableParameter::setParameterValue (float value, bool isFollowingCurve
         {
             ed.getParameterChangeHandler().parameterChanged (*this, true);
 
-            if (attachedValue != nullptr)
+            if (attachedValue != nullptr && attachedValue->followAutomation)
                 attachedValue->triggerAsyncUpdate();
         }
         else

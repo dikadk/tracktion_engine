@@ -334,6 +334,8 @@ public:
     void enablePreProcess (bool);
 
 protected:
+    static void reserveMidiOutput (Node& node, int count) { node.midiBuffer.reserve (count); }
+
     /** Called once before playback begins for each node.
         Use this to allocate buffers etc.
         This step can be used to modify the topology of the graph (i.e. add/remove nodes).

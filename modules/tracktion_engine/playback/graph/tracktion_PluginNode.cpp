@@ -96,7 +96,35 @@ void PluginNode::prepareToPlay (const tracktion::graph::PlaybackInitialisationIn
     if (props.latencyNumSamples > 0)
         automationAdjustmentTime = TimeDuration::fromSamples (-props.latencyNumSamples, sampleRate);
 
-    if (shouldUseFineGrainAutomation (*plugin))
+    wholeBlockMidi = dynamic_cast<WholeBlockMidiProcessor*> (plugin.get());
+    if (wholeBlockMidi != nullptr)
+    {
+        // The first slice swaps these buffers every block.
+        const auto count = wholeBlockMidi->getMidiBufferCapacity (info.blockSize);
+        midiMessageArray.reserve (count);
+        reserveMidiOutput (*this, count);
+
+        // The graph is ordered inputs first. A single-consumer meter or live
+        // output swaps its own array upstream, including in chains of meters.
+        Node* previous = this;
+        for (auto* node : info.nodeGraph.orderedNodes)
+        {
+            if (previous->numOutputNodes != 1)
+                break;
+
+            if (dynamic_cast<LevelMeasurerProcessingNode*> (node) == nullptr
+                && dynamic_cast<LevelMeasuringNode*> (node) == nullptr
+                && dynamic_cast<LiveMidiOutputNode*> (node) == nullptr)
+                continue;
+
+            if (node->getDirectInputNodes().front() == previous)
+            {
+                reserveMidiOutput (*node, count);
+                previous = node;
+            }
+        }
+    }
+    else if (shouldUseFineGrainAutomation (*plugin))
         subBlockSizeToUse = std::max (128, 128 * juce::roundToInt (info.sampleRate / 44100.0));
 
     canProcessBypassed = balanceLatency
@@ -237,6 +265,10 @@ void PluginNode::process (ProcessContext& pc)
 
         midiMessageArray.clear();
         midiMessageArray.isAllNotesOff = isAllNotesOff;
+
+        // Release owned notes before passing through new input at the same timestamp.
+        if (! shouldProcessPlugin && wholeBlockMidi != nullptr)
+            wholeBlockMidi->flushBypassedMidi (midiMessageArray, inputBuffers.midi);
 
         for (auto end = inputBuffers.midi.end(); inputMidiIter != end; ++inputMidiIter)
         {

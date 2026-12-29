@@ -66,6 +66,7 @@ private:
     //==============================================================================
     std::unique_ptr<Node> input;
     tracktion::engine::Plugin::Ptr plugin;
+    WholeBlockMidiProcessor* wholeBlockMidi = nullptr;
 
     const TrackMuteState* trackMuteState = nullptr;
     tracktion::graph::PlayHeadState& playHeadState;
