@@ -878,6 +878,7 @@ struct AutomatableParameter::AttachedValue  : public juce::AsyncUpdater
     virtual void updateParameterFromValue() = 0;
 
     AutomatableParameter& parameter;
+    virtual bool hasExplicitValueInState() const { return false; }
     bool followAutomation = true;
 };
 
@@ -889,6 +890,7 @@ struct AutomatableParameter::AttachedFloatValue : public AutomatableParameter::A
         parameter.setParameter (value, juce::dontSendNotification);
     }
 
+    bool hasExplicitValueInState() const override   { return ! followAutomation && ! value.isUsingDefault(); }
     void handleAsyncUpdate() override               { value.setValue (parameter.currentValue, nullptr); }
     float getValue() override                       { return value; }
     float toStoredValue (float v) const override    { return v; }
@@ -1313,6 +1315,11 @@ void AutomatableParameter::attachToExplicitValue (juce::CachedValue<float>& v)
 {
     attachToCurrentValue (v);
     attachedValue->followAutomation = false;
+}
+
+bool AutomatableParameter::hasExplicitValueInState() const
+{
+    return attachedValue != nullptr && attachedValue->hasExplicitValueInState();
 }
 
 void AutomatableParameter::attachToCurrentValue (juce::CachedValue<int>& v)

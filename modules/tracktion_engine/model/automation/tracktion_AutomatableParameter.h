@@ -42,6 +42,8 @@ public:
     void attachToCurrentValue (juce::CachedValue<float>&);
     /** Keeps the attached manual value intact while automation drives getCurrentValue(). */
     void attachToExplicitValue (juce::CachedValue<float>&);
+    /** True when the manual property already persists this parameter's explicit value. */
+    bool hasExplicitValueInState() const;
     void attachToCurrentValue (juce::CachedValue<int>&);
     void attachToCurrentValue (juce::CachedValue<bool>&);
     void updateFromAttachedValue();

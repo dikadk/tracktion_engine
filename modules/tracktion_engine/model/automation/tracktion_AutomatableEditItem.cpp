@@ -308,7 +308,7 @@ void AutomatableEditItem::saveChangedParametersToState()
 
     for (auto ap : automatableParams)
     {
-        if (ap->getCurrentValue() != ap->getCurrentExplicitValue())
+        if (! ap->hasExplicitValueInState() && ap->getCurrentValue() != ap->getCurrentExplicitValue())
         {
             stream.writeString (ap->paramID);
             stream.writeFloat (ap->getCurrentExplicitValue());
@@ -336,7 +336,8 @@ void AutomatableEditItem::restoreChangedParametersFromState()
             auto paramID = stream.readString();
             auto value = stream.readFloat();
 
-            if (auto ap = getAutomatableParameterByID (paramID))
+            // Older edits can contain a stale copy alongside the authoritative manual property.
+            if (auto ap = getAutomatableParameterByID (paramID); ap != nullptr && ! ap->hasExplicitValueInState())
                 ap->setParameter (value, juce::dontSendNotification);
         }
     }
