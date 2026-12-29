@@ -250,6 +250,11 @@ void PluginNode::process (ProcessContext& pc)
 
     const auto blockTimeRange = getEditTimeRange();
     auto inputMidiIter = inputBuffers.midi.begin();
+#if defined (TRACKTION_ENABLE_SAMPLE_ACCURATE_FOUROSC) && TRACKTION_ENABLE_SAMPLE_ACCURATE_FOUROSC
+    const bool sliceFourOsc = shouldProcessPlugin && inputBuffers.midi.isNotEmpty()
+                              && dynamic_cast<FourOscPlugin*> (plugin.get()) != nullptr;
+    double sliceStartStamp = -std::numeric_limits<double>::infinity();
+#endif
 
     // Process in blocks
     for (int subBlockNum = 0;; ++subBlockNum)
@@ -270,6 +275,48 @@ void PluginNode::process (ProcessContext& pc)
         if (! shouldProcessPlugin && wholeBlockMidi != nullptr)
             wholeBlockMidi->flushBypassedMidi (midiMessageArray, inputBuffers.midi);
 
+#if defined (TRACKTION_ENABLE_SAMPLE_ACCURATE_FOUROSC) && TRACKTION_ENABLE_SAMPLE_ACCURATE_FOUROSC
+        if (sliceFourOsc)
+        {
+            // MIDI uses audio frames even with a stationary edit clock. Find
+            // the first stamp rounding into the next slice. Division can
+            // round to either neighbour of the multiplication threshold.
+            const auto endFrame = numSamplesDone + numSamplesThisBlock;
+            double endStamp = blockNumSamples / sampleRate;
+            if (endFrame < blockNumSamples)
+            {
+                const double edge = endFrame - 0.5;
+                endStamp = edge / sampleRate;
+                const auto previous = std::nextafter (endStamp, 0.0);
+                if (endStamp * sampleRate < edge)
+                    endStamp = std::nextafter (endStamp, blockNumSamples / sampleRate);
+                else if (previous * sampleRate >= edge)
+                    endStamp = previous;
+            }
+
+            // Half-open windows partition unordered input including ties.
+            // Map each owned stamp just once, clamping only at the block end.
+            for (const auto& event : inputBuffers.midi)
+            {
+                const auto stamp = event.getTimeStamp();
+                if (std::isfinite (stamp) && stamp >= sliceStartStamp && stamp < endStamp)
+                {
+                    if (subBlockSize >= blockNumSamples)
+                    {
+                        midiMessageArray.add (event);
+                        continue;
+                    }
+
+                    const auto position = std::max (0.0, stamp) * sampleRate + 0.5;
+                    const auto frame = std::min ((choc::buffer::FrameCount) position, blockNumSamples - 1);
+                    midiMessageArray.addMidiMessage (event, (frame - numSamplesDone) / sampleRate, event.mpeSourceID);
+                }
+            }
+
+            sliceStartStamp = endStamp;
+        }
+        else
+#endif
         for (auto end = inputBuffers.midi.end(); inputMidiIter != end; ++inputMidiIter)
         {
             const auto timestamp = inputMidiIter->getTimeStamp();
@@ -293,6 +340,12 @@ void PluginNode::process (ProcessContext& pc)
         if (masterOutput && outputAudioBuffer.getNumChannels() >= 1 && outputAudioBuffer.getNumChannels() <= 2)
             masterOutput->process (outputAudioBuffer, masterSource->enabled,
                                    subBlockNum == 0 && playHeadState.didPlayheadJump());
+
+#if defined (TRACKTION_ENABLE_SAMPLE_ACCURATE_FOUROSC) && TRACKTION_ENABLE_SAMPLE_ACCURATE_FOUROSC
+        // Downstream nodes receive block-relative times, never slice offsets.
+        if (sliceFourOsc && numSamplesDone != 0)
+            midiMessageArray.addToTimestamps (numSamplesDone / sampleRate);
+#endif
 
         // Then copy the buffers to the outputs
         if (subBlockNum == 0)

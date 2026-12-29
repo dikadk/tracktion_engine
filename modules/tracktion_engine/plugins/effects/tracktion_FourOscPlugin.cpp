@@ -290,6 +290,9 @@ public:
 
     void noteStarted() override
     {
+#if defined (TRACKTION_ENABLE_SAMPLE_ACCURATE_FOUROSC) && TRACKTION_ENABLE_SAMPLE_ACCURATE_FOUROSC
+        newPitch = true;
+#endif
         if (isPlaying)
         {
             if (synth.isLegato())
@@ -404,7 +407,11 @@ public:
     {
         juce::ScopedValueSetter<bool> svs (snapAllValues, firstBlock || snapAllValues);
 
+#if defined (TRACKTION_ENABLE_SAMPLE_ACCURATE_FOUROSC) && TRACKTION_ENABLE_SAMPLE_ACCURATE_FOUROSC
+        updateParams (numSamples, startSample);
+#else
         updateParams (numSamples);
+#endif
 
         if (firstBlock)
         {
@@ -415,16 +422,28 @@ public:
         if (numSamples > renderBuffer.getNumSamples())
             renderBuffer.setSize (2, numSamples, false, false, true);
 
+#if defined (TRACKTION_ENABLE_SAMPLE_ACCURATE_FOUROSC) && TRACKTION_ENABLE_SAMPLE_ACCURATE_FOUROSC
+        // An event can split a voice render down to a single sample.
+        renderBuffer.clear (0, numSamples);
+        for (size_t i = 0; i < std::size (oscillators); ++i)
+            if (settings[i].wave != Oscillator::none)
+                oscillators[i].process (renderBuffer, 0, numSamples);
+#else
         renderBuffer.clear();
 
         // Run oscillators
         for (auto& o : oscillators)
             o.process (renderBuffer, 0, numSamples);
+#endif
 
         // Apply velocity
         float velocityGain = velocityToGain (currentlyPlayingNote.noteOnVelocity.asUnsignedFloat(), paramValue (synth.ampVelocity) / 100.0f);
         velocityGain = juce::jlimit (0.0f, 1.0f, velocityGain);
+#if defined (TRACKTION_ENABLE_SAMPLE_ACCURATE_FOUROSC) && TRACKTION_ENABLE_SAMPLE_ACCURATE_FOUROSC
+        renderBuffer.applyGain (0, numSamples, velocityGain);
+#else
         renderBuffer.applyGain (velocityGain);
+#endif
 
         // Apply filter
         if (synth.filterTypeValue != 0)
@@ -503,7 +522,11 @@ public:
              positions.add ((12.0f * std::log2 (lastFilterFreq / 440.0f) + 69.0f) / 135.076232f);
     }
 
+#if defined (TRACKTION_ENABLE_SAMPLE_ACCURATE_FOUROSC) && TRACKTION_ENABLE_SAMPLE_ACCURATE_FOUROSC
+    void updateParams (int numSamples, int startSample = 0)
+#else
     void updateParams (int numSamples)
+#endif
     {
         // Update mod values
         currentModValue[(int)FourOscPlugin::lfo1] = lfo1.getCurrentValue();
@@ -656,8 +679,27 @@ public:
         }
 
         // Oscillators
+#if defined (TRACKTION_ENABLE_SAMPLE_ACCURATE_FOUROSC) && TRACKTION_ENABLE_SAMPLE_ACCURATE_FOUROSC
+        // Hold the glide pitch for this 32-frame modulation slice. An
+        // intervening MIDI event may still change bend, tuning or the target.
+        if (numSamples > 0)
+        {
+            const auto firstPitch = activeNote.getNextValue();
+            if (startSample == 0 || newPitch)
+                slicePitch = firstPitch;
+
+            newPitch = false;
+
+            // A float skip rounds differently from N individual increments.
+            for (int i = 1; i < numSamples && activeNote.isSmoothing(); ++i)
+                activeNote.getNextValue();
+        }
+
+        const double activeNoteSmoothed = numSamples > 0 ? slicePitch : activeNote.getCurrentValue();
+#else
         double activeNoteSmoothed = activeNote.getNextValue();
         activeNote.skip (numSamples);
+#endif
 
         int idx = 0;
         for (auto& o : oscillators)
@@ -668,8 +710,21 @@ public:
 
             o.setNote (float (note));
             o.setGain (juce::Decibels::decibelsToGain (paramValue (synth.oscParams[idx]->level)));
+#if defined (TRACKTION_ENABLE_SAMPLE_ACCURATE_FOUROSC) && TRACKTION_ENABLE_SAMPLE_ACCURATE_FOUROSC
+            // Both setters broadcast to every unison oscillator. Keep reading
+            // modulation at every boundary, but broadcast changes only.
+            auto& last = settings[idx];
+            const auto wave = static_cast<Oscillator::Waves> (synth.oscParams[idx]->waveShapeValue.get());
+            const auto width = paramValue (synth.oscParams[idx]->pulseWidth);
+            if (last.wave != wave)
+                o.setWave (wave);
+            if (last.width != width)
+                o.setPulseWidth (width);
+            last = { wave, width };
+#else
             o.setWave ((Oscillator::Waves)(int (synth.oscParams[idx]->waveShapeValue.get())));
             o.setPulseWidth (paramValue (synth.oscParams[idx]->pulseWidth));
+#endif
             o.setNumVoices (synth.oscParams[idx]->voicesValue);
             o.setDetune (paramValue (synth.oscParams[idx]->detune));
             o.setSpread (paramValue (synth.oscParams[idx]->spread) / 100.0f);
@@ -691,7 +746,11 @@ public:
     void noteKeyStateChanged() override     {}
 
 private:
+#if defined (TRACKTION_ENABLE_SAMPLE_ACCURATE_FOUROSC) && TRACKTION_ENABLE_SAMPLE_ACCURATE_FOUROSC
+    float paramValue (const AutomatableParameter::Ptr& param)
+#else
     float paramValue (AutomatableParameter::Ptr param)
+#endif
     {
         jassert (param != nullptr);
         if (param == nullptr)
@@ -740,6 +799,14 @@ private:
 
     juce::AudioBuffer<float> renderBuffer {2, 512};
     MultiVoiceOscillator oscillators[4];
+#if defined (TRACKTION_ENABLE_SAMPLE_ACCURATE_FOUROSC) && TRACKTION_ENABLE_SAMPLE_ACCURATE_FOUROSC
+    struct OscillatorSettings
+    {
+        Oscillator::Waves wave = Oscillator::none;
+        float width = -1.0f;
+    };
+    OscillatorSettings settings[4];
+#endif
     ExpEnvelope ampAdsr;
     LinEnvelope filterAdsr, modAdsr1, modAdsr2;
     SimpleLFO lfo1, lfo2;
@@ -749,6 +816,10 @@ private:
 
     bool retrigger = false, isPlaying = false, isQuickStop = false, snapAllValues = false, firstBlock = false;
     juce::LinearSmoothedValue<float> activeNote;
+#if defined (TRACKTION_ENABLE_SAMPLE_ACCURATE_FOUROSC) && TRACKTION_ENABLE_SAMPLE_ACCURATE_FOUROSC
+    float slicePitch = 0;
+    bool newPitch = true;
+#endif
     float lastLegato = -1.0f, lastFilterFreq = 0;
 
     float currentModValue[FourOscPlugin::numModSources] = {0};
@@ -1475,10 +1546,129 @@ void FourOscPlugin::applyToBuffer (const PluginRenderContext& fc)
         int todo = fc.bufferNumSamples;
         int pos  = fc.bufferStartSample;
 
+#if defined (TRACKTION_ENABLE_SAMPLE_ACCURATE_FOUROSC) && TRACKTION_ENABLE_SAMPLE_ACCURATE_FOUROSC
+        // Only a full prepare changes the MPE rate. Graph reuse can rewrite
+        // Plugin::sampleRate while this instance is processing the old graph.
+        const auto rate = juce::MPESynthesiserBase::getSampleRate();
+        const auto duration = fc.bufferNumSamples / rate;
+        const auto* const events = fc.bufferForMidiMessages;
+        const int eventCount = events != nullptr ? events->size() : 0;
+        const auto frameAt = [&] (int index)
+        {
+            const double stamp = (*events)[index].getTimeStamp();
+            const double seconds = stamp + fc.midiBufferOffset;
+
+            // An offset can cancel most of the timestamp. Bound rounding error
+            // by the operands, not by the much smaller duration alone.
+            const double error = fc.midiBufferOffset == 0.0 ? 0.0
+                : std::numeric_limits<double>::epsilon() * (std::abs (stamp) + std::abs (fc.midiBufferOffset) + duration);
+
+            if (! std::isfinite (seconds) || seconds >= duration - error)
+                return fc.bufferNumSamples;
+
+            return (int) std::min (std::max (0.0, seconds) * rate + 0.5, (double) (fc.bufferNumSamples - 1));
+        };
+
+        // MIDI sources can be appended out of order. Keep a linear cursor for
+        // ordered blocks, including equal-frame events in their original order.
+        int nextEvent = 0;
+        bool ordered = true;
+        for (int i = 1, previous = eventCount > 0 ? frameAt (0) : 0; i < eventCount; ++i)
+        {
+            const int frame = frameAt (i);
+            if (frame < previous)
+            {
+                ordered = false;
+                break;
+            }
+            previous = frame;
+        }
+#endif
+
         while (todo > 0)
         {
             int thisBlock = std::min (32, todo);
 
+#if defined (TRACKTION_ENABLE_SAMPLE_ACCURATE_FOUROSC) && TRACKTION_ENABLE_SAMPLE_ACCURATE_FOUROSC
+            float left[32] {}, right[32] {};
+            float* channels[] { left, right };
+            juce::AudioBuffer<float> audio (channels, 2, thisBlock);
+            updateParams (audio);
+
+            const int sliceStart = pos - fc.bufferStartSample;
+            int rendered = 0;
+            const auto dispatch = [&] (int frame, int index)
+            {
+                if (frame > rendered)
+                {
+                    renderNextSubBlock (audio, rendered, frame - rendered);
+                    rendered = frame;
+                }
+
+                handleMidiEvent ((*events)[index]);
+            };
+
+            if (ordered)
+            {
+                while (nextEvent < eventCount)
+                {
+                    const int frame = frameAt (nextEvent) - sliceStart;
+                    if (frame >= thisBlock)
+                        break;
+
+                    dispatch (frame, nextEvent++);
+                }
+            }
+            else
+            {
+                // Bucket indices, never messages. Prepending in reverse keeps
+                // ties stable without modifying or allocating for shared input.
+                struct Link { int index, next; };
+                Link links[512];
+                int heads[32] {};
+                int used = 0;
+                bool overflow = false;
+                for (int i = eventCount; --i >= 0;)
+                {
+                    const int frame = frameAt (i) - sliceStart;
+                    if (frame < 0 || frame >= thisBlock)
+                        continue;
+
+                    if (used == (int) std::size (links))
+                    {
+                        overflow = true;
+                        break;
+                    }
+
+                    links[used] = { i, heads[frame] };
+                    heads[frame] = ++used;
+                }
+
+                for (int frame = 0; frame < thisBlock; ++frame)
+                {
+                    if (overflow)
+                    {
+                        // Rare dense slice. Rescan instead of dropping events.
+                        for (int i = 0; i < eventCount; ++i)
+                            if (frameAt (i) == sliceStart + frame)
+                                dispatch (frame, i);
+                    }
+                    else
+                    {
+                        for (int j = heads[frame]; j != 0; j = links[j - 1].next)
+                            dispatch (frame, links[j - 1].index);
+                    }
+                }
+            }
+
+            // Split voices at MIDI boundaries, retaining one effects, plugin
+            // smoother and meter pass per original slice.
+            renderNextSubBlock (audio, rendered, thisBlock - rendered);
+            applyEffects (audio);
+
+            for (auto& itr : smoothers)
+                itr.second.process (thisBlock);
+#else
             AudioScratchBuffer workBuffer (2, thisBlock);
             workBuffer.buffer.clear();
 
@@ -1494,18 +1684,20 @@ void FourOscPlugin::applyToBuffer (const PluginRenderContext& fc)
             }
 
             applyToBuffer (workBuffer.buffer, midi);
+            auto& audio = workBuffer.buffer;
+#endif
 
             if (fc.destBuffer->getNumChannels() == 1)
             {
-                fc.destBuffer->copyFrom (0, pos, workBuffer.buffer, 0, 0, thisBlock);
+                fc.destBuffer->copyFrom (0, pos, audio, 0, 0, thisBlock);
             }
             else
             {
-                fc.destBuffer->copyFrom (0, pos, workBuffer.buffer, 0, 0, thisBlock);
-                fc.destBuffer->copyFrom (1, pos, workBuffer.buffer, 1, 0, thisBlock);
+                fc.destBuffer->copyFrom (0, pos, audio, 0, 0, thisBlock);
+                fc.destBuffer->copyFrom (1, pos, audio, 1, 0, thisBlock);
             }
 
-            levelMeasurer.processBuffer (workBuffer.buffer, 0, thisBlock);
+            levelMeasurer.processBuffer (audio, 0, thisBlock);
 
             todo -= thisBlock;
             pos += thisBlock;
