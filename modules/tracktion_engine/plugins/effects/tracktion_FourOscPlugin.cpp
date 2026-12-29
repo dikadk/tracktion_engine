@@ -291,13 +291,28 @@ public:
     void noteStarted() override
     {
 #if defined (TRACKTION_ENABLE_SAMPLE_ACCURATE_FOUROSC) && TRACKTION_ENABLE_SAMPLE_ACCURATE_FOUROSC
+        // JUCE has already replaced currentlyPlayingNote with the incoming note.
+        const bool overlap = keyHeld;
+        // A deferred attack can still be sustained after its key went up.
+        noteKeyStateChanged();
         newPitch = true;
 #endif
         if (isPlaying)
         {
             if (synth.isLegato())
             {
+#if defined (TRACKTION_ENABLE_SAMPLE_ACCURATE_FOUROSC) && TRACKTION_ENABLE_SAMPLE_ACCURATE_FOUROSC
+                // This attack supersedes any pending mono restart.
+                retrigger = false;
+                isQuickStop = false;
+                // Zero also cancels any unfinished slide at this attack.
+                if (! overlap || synth.legato->getCurrentValue() <= 0.0f)
+                    activeNote.setCurrentAndTargetValue (currentlyPlayingNote.initialNote);
+                else
+                    activeNote.setTargetValue (currentlyPlayingNote.initialNote);
+#else
                 activeNote.setTargetValue (currentlyPlayingNote.initialNote);
+#endif
 
                 ampAdsr.noteOn();
                 filterAdsr.noteOn();
@@ -306,7 +321,12 @@ public:
             }
             else
             {
+#if defined (TRACKTION_ENABLE_SAMPLE_ACCURATE_FOUROSC) && TRACKTION_ENABLE_SAMPLE_ACCURATE_FOUROSC
+                // Fade the old sound without releasing the incoming key.
+                stopSound (true);
+#else
                 noteStopped (true);
+#endif
                 retrigger = true;
                 isQuickStop = true;
             }
@@ -350,7 +370,18 @@ public:
         }
     }
 
+#if defined (TRACKTION_ENABLE_SAMPLE_ACCURATE_FOUROSC) && TRACKTION_ENABLE_SAMPLE_ACCURATE_FOUROSC
     void noteStopped (bool allowTailOff) override
+    {
+        keyHeld = false;
+        retrigger = false;
+        stopSound (allowTailOff);
+    }
+
+    void stopSound (bool allowTailOff)
+#else
+    void noteStopped (bool allowTailOff) override
+#endif
     {
         if (allowTailOff)
         {
@@ -479,6 +510,9 @@ public:
         if (! ampAdsr.isActive())
         {
             isPlaying = false;
+#if defined (TRACKTION_ENABLE_SAMPLE_ACCURATE_FOUROSC) && TRACKTION_ENABLE_SAMPLE_ACCURATE_FOUROSC
+            isQuickStop = false;
+#endif
             if (retrigger)
             {
                 noteStarted();
@@ -743,7 +777,15 @@ public:
     void notePressureChanged() override     {}
     void notePitchbendChanged() override    {}
     void noteTimbreChanged() override       {}
+#if defined (TRACKTION_ENABLE_SAMPLE_ACCURATE_FOUROSC) && TRACKTION_ENABLE_SAMPLE_ACCURATE_FOUROSC
+    void noteKeyStateChanged() override
+    {
+        const auto state = currentlyPlayingNote.keyState;
+        keyHeld = state == juce::MPENote::keyDown || state == juce::MPENote::keyDownAndSustained;
+    }
+#else
     void noteKeyStateChanged() override     {}
+#endif
 
 private:
 #if defined (TRACKTION_ENABLE_SAMPLE_ACCURATE_FOUROSC) && TRACKTION_ENABLE_SAMPLE_ACCURATE_FOUROSC
@@ -818,7 +860,7 @@ private:
     juce::LinearSmoothedValue<float> activeNote;
 #if defined (TRACKTION_ENABLE_SAMPLE_ACCURATE_FOUROSC) && TRACKTION_ENABLE_SAMPLE_ACCURATE_FOUROSC
     float slicePitch = 0;
-    bool newPitch = true;
+    bool newPitch = true, keyHeld = false;
 #endif
     float lastLegato = -1.0f, lastFilterFreq = 0;
 
