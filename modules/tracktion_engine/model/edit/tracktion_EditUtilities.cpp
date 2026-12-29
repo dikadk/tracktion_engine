@@ -863,7 +863,27 @@ juce::Result mergeMidiClips (juce::Array<MidiClip*> clips, SelectionManager* sm)
 
                     const auto offset = BeatDuration::fromBeats (c->getPosition().getOffset().inSeconds() * c->edit.tempoSequence.getBeatsPerSecondAt (c->getPosition().getStart(), true));
 
-                    sourceList.trimOutside (toPosition (offset), toPosition (offset + c->getLengthInBeats()), nullptr);
+                    const auto start = toPosition (offset);
+                    const auto end = toPosition (offset + c->getLengthInBeats());
+
+                    // trimOutside drops onsets in the final 0.0001 beats.
+                    // Keep only repaired hits inside this source window.
+                    juce::Array<juce::ValueTree> releases;
+
+                    if (! c->isLooping() && c->edit.getTransport().shouldRepairZeroLengthMidiNotes())
+                        for (auto* note : sourceList.getNotes())
+                            if (note->getStartBeat() >= start && note->getStartBeat() < end - 0.000000001_bd
+                                && note->state.hasProperty ("repairedReleaseLength")
+                                && double (note->state["repairedReleaseLength"]) == note->getLengthBeats().inBeats())
+                                releases.add (note->state);
+
+                    for (auto& release : releases)
+                        sourceList.state.removeChild (release, nullptr);
+
+                    sourceList.trimOutside (start, end, nullptr);
+
+                    for (auto& release : releases)
+                        sourceList.state.appendChild (release, nullptr);
                     sourceList.moveAllBeatPositions (c->getStartBeat() - startBeat - offset, nullptr);
 
                     destinationList.addFrom (sourceList, nullptr);

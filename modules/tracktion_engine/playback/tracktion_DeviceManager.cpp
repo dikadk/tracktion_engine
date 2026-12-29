@@ -507,10 +507,42 @@ void DeviceManager::restartMidiCheckTimer()
         stopTimer();
 }
 
+namespace
+{
+    // A scan may call application code while opening or publishing devices.
+    thread_local bool applyingMidiList = false;
+    thread_local DeviceManager* flushingMidiManager = nullptr;
+    thread_local bool requestedDuringFlush = false;
+}
+
 void DeviceManager::rescanMidiDeviceList()
 {
+    if (flushingMidiManager == this)
+        requestedDuringFlush = true;
     onlyRescanMidiOnHardwareChange = false;
     startTimer (5);
+}
+
+bool DeviceManager::flushPendingMidiDeviceChanges()
+{
+    TRACKTION_ASSERT_MESSAGE_THREAD
+    if (applyingMidiList || flushingMidiManager != nullptr)
+        return false;
+
+    if (onlyRescanMidiOnHardwareChange)
+        return true;
+
+    const juce::ScopedValueSetter<DeviceManager*> scope (flushingMidiManager, this);
+    const juce::ScopedValueSetter<bool> requested (requestedDuringFlush, false);
+    applyNewMidiDeviceList();
+
+    if (requestedDuringFlush)
+    {
+        rescanMidiDeviceList();
+        return false;
+    }
+
+    return onlyRescanMidiOnHardwareChange;
 }
 
 void DeviceManager::timerCallback()
@@ -523,6 +555,7 @@ void DeviceManager::applyNewMidiDeviceList()
     CRASH_TRACER
     TRACKTION_ASSERT_MESSAGE_THREAD
 
+    const juce::ScopedValueSetter<bool> applying (applyingMidiList, true);
     restartMidiCheckTimer();
 
     if (lastMIDIDeviceList == nullptr)

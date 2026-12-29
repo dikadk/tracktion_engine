@@ -23,7 +23,7 @@ MidiNode::MidiNode (std::vector<juce::MidiMessageSequence> sequences,
                     LiveClipLevel liveClipLevel,
                     ProcessState& processStateToUse,
                     EditItemID editItemIDToUse,
-                    std::function<bool()> shouldBeMuted)
+                    std::function<bool()> shouldBeMuted, uint32_t managedPedals_, bool releaseOnSeek_)
     : TracktionEngineNode (processStateToUse),
       ms (std::move (sequences)),
       timeBase (tb),
@@ -33,6 +33,8 @@ MidiNode::MidiNode (std::vector<juce::MidiMessageSequence> sequences,
       clipLevel (liveClipLevel),
       editItemID (editItemIDToUse),
       shouldBeMutedDelegate (std::move (shouldBeMuted)),
+      managedPedals (managedPedals_),
+      releaseOnSeek (releaseOnSeek_),
       wasMute (liveClipLevel.isMute())
 {
     // -1 from the channel numbers end here as Range end is exclusive
@@ -130,7 +132,7 @@ void MidiNode::processSection (Node::ProcessContext& pc,
         if (mute != wasMute)
         {
             wasMute = mute;
-            MidiNodeHelpers::createNoteOffs (pc.buffers.midi, sequence, midiSourceID, localTime.getStart(), {}, getPlayHead().isPlaying());
+            MidiNodeHelpers::createNoteOffs (pc.buffers.midi, sequence, midiSourceID, localTime.getStart(), {}, getPlayHead().isPlaying(), managedPedals);
         }
 
         return;
@@ -200,7 +202,7 @@ void MidiNode::processSection (Node::ProcessContext& pc,
         MidiNodeHelpers::createNoteOffs (pc.buffers.midi, sequence, midiSourceID,
                                          localTime.getEnd(),
                                          localTime.getLength() - 0.00001,
-                                         getPlayHead().isPlaying());
+                                         getPlayHead().isPlaying(), managedPedals);
 
    #if TRACKTION_SANITY_CHECK_MIDI_BUFFERS
     MidiNodeHelpers::sanityCheckMidiBuffer (pc.buffers.midi, localTime.getLength());

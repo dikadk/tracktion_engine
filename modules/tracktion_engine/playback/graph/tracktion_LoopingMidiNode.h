@@ -39,7 +39,8 @@ public:
                      const QuantisationType&,
                      const GrooveTemplate*,
                      float grooveStrength,
-                     std::function<bool()> shouldBeMutedDelegate = nullptr);
+                     std::function<bool()> shouldBeMutedDelegate = nullptr,
+                     bool boundedReleases = false, uint32_t managedPedals = 0);
 
     /** Returns the EditItemID to identify this Node. */
     EditItemID getItemID() const                            { return editItemID; }
@@ -78,6 +79,7 @@ private:
     LiveClipLevel clipLevel;
     EditItemID editItemID;
     std::function<bool()> shouldBeMutedDelegate = nullptr;
+    const uint32_t managedPedals;
     std::shared_ptr<BeatDuration> dynamicOffsetBeats = std::make_shared<BeatDuration>();
 
     MPESourceID midiSourceID = createUniqueMPESourceID();

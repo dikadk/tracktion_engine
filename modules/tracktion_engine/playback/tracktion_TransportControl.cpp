@@ -240,6 +240,7 @@ struct TransportControl::TransportState : private juce::ValueTree::Listener
     }
 
     //==============================================================================
+    std::atomic<bool> repairZeroLengthMidiNotes { false };
     juce::CachedValue<bool> playing, recording, safeRecording;
     juce::CachedValue<bool> discardRecordings, clearDevices, justSendMMCIfEnabled, canSendMMCStop,
                             allowRecordingIfNoInputsArmed, clearDevicesOnStop;
@@ -1016,6 +1017,28 @@ void TransportControl::syncToEdit (Edit* editToSyncTo, bool isPreview)
             playbackContext->syncToContext (targetContext, previousBarTime, syncInterval);
         }
     }
+}
+
+void TransportControl::setRepairZeroLengthMidiNotes (bool enabled)
+{
+    TRACKTION_ASSERT_MESSAGE_THREAD
+    transportState->repairZeroLengthMidiNotes = enabled;
+}
+
+bool TransportControl::shouldRepairZeroLengthMidiNotes() const
+{
+    return transportState->repairZeroLengthMidiNotes;
+}
+
+TimePosition TransportControl::getRepairedMidiNoteEnd (TimePosition start) const
+{
+    // MidiNote advances note-offs by 100 us or 0.00001 beats. Leave two
+    // samples after the larger adjustment, including conversion round-off.
+    const auto& tempo = edit.tempoSequence;
+    const auto beatEnd = tempo.toTime (tempo.toBeats (start) + BeatDuration::fromBeats (0.00001));
+    const auto timeEnd = start + TimeDuration::fromSeconds (0.0001);
+    const auto rate = edit.engine.getDeviceManager().getSampleRate();
+    return std::max (beatEnd, timeEnd) + TimeDuration::fromSamples (2, rate > 0.0 ? rate : 44100.0);
 }
 
 bool TransportControl::isPlaying() const                { return transportState->playing; }

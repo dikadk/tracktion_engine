@@ -1150,14 +1150,14 @@ public:
                           BeatDuration offsetToUse,
                           const QuantisationType& quantisation_,
                           const GrooveTemplate* groove_,
-                          float grooveStrength_)
+                          float grooveStrength_, bool boundedReleases_)
         : sequences (std::move (sequencesToUse)),
           editRange (editRangeToUse),
           loopRange (loopRangeToUse),
           offset (offsetToUse),
           quantisation (quantisation_),
           groove (groove_ != nullptr ? *groove_ : GrooveTemplate()),
-          grooveStrength (grooveStrength_)
+          grooveStrength (grooveStrength_), boundedReleases (boundedReleases_)
     {
         assert (sequences.size() > 0);
     }
@@ -1213,7 +1213,7 @@ public:
                          MPESourceID midiSourceID,
                          bool isPlaying,
                          bool isContiguousWithPreviousBlock,
-                         bool lastBlockOfLoop)
+                         bool lastBlockOfLoop, uint32_t managedPedals)
     {
         const auto secondsPerBeat = sectionEditTimeRange.getLength() / sectionEditBeatRange.getLength().inBeats();
         const auto blockStartBeatRelativeToClip = sectionEditBeatRange.getStart() - (editRange.getStart() + *dynamicOffsetBeats);
@@ -1234,7 +1234,7 @@ public:
                                                  destBuffer,
                                                  midiSourceID,
                                                  timePositionOfLastSample,
-                                                 isPlaying);
+                                                 isPlaying, managedPedals);
 
             return;
         }
@@ -1268,7 +1268,7 @@ public:
                                              destBuffer,
                                              midiSourceID,
                                              0.0,
-                                             isPlaying);
+                                             isPlaying, managedPedals);
 
             // Only create messages at clip start, otherwise use the existing note state
             // This prevents notes from retriggering when the step clip content is modified during playback
@@ -1290,6 +1290,10 @@ public:
 
         // Iterate notes in blocks
         {
+            // Bounded clips have one channel. Track this block's unmatched
+            // attacks by pitch, using one-based indices so zero means absent.
+            std::array<int, 128> attacks {};
+
             for (;;)
             {
                 if (generator->exhausted())
@@ -1299,7 +1303,11 @@ public:
                 const EditBeatPosition editBeatPosition = e.getTimeStamp();
 
                 // Ensure we stop at the clip end
-                if (editBeatPosition >= clipIntersection.getEnd().inBeats())
+                // An off exactly on a block boundary belongs to the next
+                // block, even if beat accumulation undershoots by a few ulps.
+                if (editBeatPosition >= clipIntersection.getEnd().inBeats()
+                    || (boundedReleases && e.isNoteOff() && ! isLastBlockOfClip
+                        && clipIntersection.getEnd().inBeats() - editBeatPosition < 0.00001 * beatDurationOfOneSample))
                     break;
 
                 BlockBeatPosition blockBeatPosition = editBeatPosition - sectionEditBeatRange.getStart().inBeats();
@@ -1313,12 +1321,41 @@ public:
 
                 blockBeatPosition = std::max (blockBeatPosition, 0.0);
 
-                // Note-offs that are on the end boundry need to be nudged back by 1 sample so they're not lost (which leads to stuck notes)
-                if (e.isNoteOff() && juce::isWithin (editBeatPosition, clipIntersection.getEnd().inBeats(), beatDurationOfOneSample))
+                if (boundedReleases && e.isNoteOff() && blockBeatPosition < 0.00001 * beatDurationOfOneSample)
+                    blockBeatPosition = 0.0;
+
+                // Bounded export already places the release inside the clip.
+                // A second nudge can move it before its own final-sample onset.
+                if (! boundedReleases && e.isNoteOff()
+                    && juce::isWithin (editBeatPosition, clipIntersection.getEnd().inBeats(), beatDurationOfOneSample))
                     blockBeatPosition = blockBeatPosition - beatDurationOfOneSample;
 
                 e.multiplyVelocity (volScale);
-                const auto eventTimeSeconds = blockBeatPosition * secondsPerBeat.inSeconds();
+                auto eventTimeSeconds = blockBeatPosition * secondsPerBeat.inSeconds();
+
+                if (boundedReleases && e.isNoteOnOrOff() && juce::isPositiveAndBelow (e.getNoteNumber(), 128))
+                {
+                    auto& attack = attacks[(size_t) e.getNoteNumber()];
+
+                    if (e.isNoteOn())
+                        attack = destBuffer.size() + 1;
+                    else if (attack != 0)
+                    {
+                        // Adding the clip start can collapse adjacent local beats.
+                        // Separate only this gate's own release, in final block time.
+                        const auto on = destBuffer[attack - 1].getTimeStamp();
+
+                        if (eventTimeSeconds <= on)
+                        {
+                            // Audio threads may flush subnormal timestamps to zero.
+                            eventTimeSeconds = on == 0.0 ? std::numeric_limits<double>::min()
+                                                         : std::nextafter (on, std::numeric_limits<double>::infinity());
+                        }
+
+                        attack = 0;
+                    }
+                }
+
                 destBuffer.addMidiMessage (e, eventTimeSeconds, midiSourceID);
 
                 // Update note list
@@ -1336,7 +1373,7 @@ public:
                                              destBuffer,
                                              midiSourceID,
                                              timePositionOfLastSample,
-                                             isPlaying);
+                                             isPlaying, managedPedals);
 
         if (isLastBlockOfClip)
         {
@@ -1349,7 +1386,7 @@ public:
                                              destBuffer,
                                              midiSourceID,
                                              eventTimeSeconds,
-                                             isPlaying);
+                                             isPlaying, managedPedals);
         }
     }
 
@@ -1385,6 +1422,7 @@ private:
     QuantisationType quantisation;
     GrooveTemplate groove;
     float grooveStrength = 0.0f;
+    const bool boundedReleases;
     bool initialised = false;
 
     bool shouldCreateMessagesForTime = false, shouldSendNoteOffsForNotesNoLongerPlaying = false;
@@ -1407,7 +1445,7 @@ LoopingMidiNode::LoopingMidiNode (std::vector<juce::MidiMessageSequence> sequenc
                                   const QuantisationType& quantisation,
                                   const GrooveTemplate* groove,
                                   float grooveStrength,
-                                  std::function<bool()> shouldBeMuted)
+                                  std::function<bool()> shouldBeMuted, bool boundedReleases, uint32_t managedPedals_)
     : TracktionEngineNode (processStateToUse),
       channelNumbers (midiChannelNumbers),
       useMPEChannelMode (useMPE),
@@ -1415,6 +1453,7 @@ LoopingMidiNode::LoopingMidiNode (std::vector<juce::MidiMessageSequence> sequenc
       clipLevel (liveClipLevel),
       editItemID (editItemIDToUse),
       shouldBeMutedDelegate (std::move (shouldBeMuted)),
+      managedPedals (managedPedals_),
       wasMute (liveClipLevel.isMute())
 {
     jassert (! sequences.empty());
@@ -1429,7 +1468,7 @@ LoopingMidiNode::LoopingMidiNode (std::vector<juce::MidiMessageSequence> sequenc
                                                                    sequenceOffset,
                                                                    quantisation,
                                                                    groove,
-                                                                   grooveStrength);
+                                                                   grooveStrength, boundedReleases);
 }
 
 const std::shared_ptr<ActiveNoteList>& LoopingMidiNode::getActiveNoteList() const
@@ -1515,7 +1554,7 @@ void LoopingMidiNode::process (ProcessContext& pc)
                                              pc.buffers.midi,
                                              midiSourceID,
                                              (getEditTimeRange().getLength() - 10us).inSeconds(),
-                                             isPlaying);
+                                             isPlaying, managedPedals);
         }
 
         return;
@@ -1530,7 +1569,7 @@ void LoopingMidiNode::process (ProcessContext& pc)
                                           midiSourceID,
                                           isPlaying,
                                           getPlayHeadState().isContiguousWithPreviousBlock(),
-                                          getPlayHeadState().isLastBlockOfLoop());
+                                          getPlayHeadState().isLastBlockOfLoop(), managedPedals);
 }
 
 }} // namespace tracktion { inline namespace engine

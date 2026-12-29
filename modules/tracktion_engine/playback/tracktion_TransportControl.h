@@ -130,6 +130,13 @@ public:
     /** Returns true if recording is in progress. */
     bool isRecording() const;
 
+    /** Opt in per edit, on the message thread. Never saved in the edit. */
+    void setRepairZeroLengthMidiNotes (bool);
+    bool shouldRepairZeroLengthMidiNotes() const;
+
+    /** End of a same-sample pair, allowing for both MIDI playback time bases. */
+    TimePosition getRepairedMidiNoteEnd (TimePosition start) const;
+
     /** Returns true if safe-recording is in progress. */
     bool isSafeRecording() const;
 

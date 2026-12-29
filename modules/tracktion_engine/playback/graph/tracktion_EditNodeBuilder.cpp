@@ -15,6 +15,8 @@
 #define USE_DYNAMIC_OFFSET_CONTAINER_CLIP 1
 
 
+#include "../../midi/tracktion_MidiClock.h"
+
 namespace tracktion { inline namespace engine
 {
 
@@ -664,23 +666,349 @@ std::unique_ptr<tracktion::graph::Node> createNodeForAudioClip (AudioClipBase& c
     return createNodeForAudioClip (clip, clip.itemID, clip.getEditTimeRange(), includeMelodyne, params, role);
 }
 
+struct PedalSequences
+{
+    std::map<MidiClip*, juce::MidiMessageSequence> clips;
+    uint32_t managedPedals = 0;
+};
+
+// Only conflicting pedal lanes are scheduled here. Sources keep independent
+// live mute levels. A release is conditional on the last delivered press.
+struct PedalPlayback
+{
+    struct Gesture
+    {
+        TimePosition at;
+        double beat, start, local;
+        int lane, input, value;
+        LiveClipLevel level;
+        MPESourceID source;
+    };
+
+    std::vector<Gesture> events;
+    // Search one sorted history per contributing source on discontinuities.
+    // Never walk a clip's earlier events in the audio thread.
+    static constexpr size_t maxSourcesPerLane = 64;
+    struct History
+    {
+        std::vector<const Gesture*> explicitEvents;
+        TimePosition release;
+    };
+
+    std::array<std::vector<History>, 32> history;
+    bool wasPlaying = false;
+    TimePosition previousEnd;
+
+    void index()
+    {
+        std::map<std::pair<int, int>, size_t> positions;
+
+        for (const auto& e : events)
+        {
+            auto& sources = history[(size_t) e.lane];
+            const auto [it, inserted] = positions.emplace (std::make_pair (e.lane, e.input), sources.size());
+
+            if (inserted)
+                sources.emplace_back();
+
+            auto& h = sources[it->second];
+
+            if (e.value < 0)
+                h.release = e.at;
+            else
+                h.explicitEvents.push_back (&e);
+        }
+    }
+
+    const Gesture* chase (size_t lane, TimePosition start) const noexcept
+    {
+        const Gesture* latest = nullptr;
+        TimePosition release;
+
+        for (const auto& source : history[lane])
+        {
+            const auto& eventsForSource = source.explicitEvents;
+            auto it = std::lower_bound (eventsForSource.begin(), eventsForSource.end(), start,
+                                        [] (auto* e, TimePosition t) { return e->at < t; });
+
+            if (it == eventsForSource.begin())
+                continue;
+
+            auto* e = *std::prev (it);
+
+            if (! e->level.isMute() && (latest == nullptr || e > latest))
+            {
+                latest = e;
+                release = source.release;
+            }
+        }
+
+        return latest != nullptr && latest->value >= 64 && start < release ? latest : nullptr;
+    }
+
+    std::array<const Gesture*, 32> held {};
+
+    void render (MidiMessageArray& out, TimeRange time, BeatRange beats, bool continuous, bool playing) noexcept
+    {
+        const auto start = time.getStart();
+        auto send = [&] (const Gesture& e, int value, double t)
+        {
+            out.addMidiMessage (juce::MidiMessage::controllerEvent (e.lane / 2 + 1, 64 + (e.lane % 2) * 2, value), t, e.source);
+        };
+
+        const bool entering = playing && (! wasPlaying || ! continuous
+                                           || std::abs ((start - previousEnd).inSeconds()) > 1.0e-8);
+        previousEnd = time.getEnd();
+        wasPlaying = playing;
+
+        for (size_t i = 0; i < held.size(); ++i)
+        {
+            auto& e = held[i];
+
+            if (e != nullptr && (entering || ! playing || e->level.isMute()))
+            {
+                send (*e, 0, 0.0);
+                e = nullptr;
+            }
+
+            if (entering && ! history[i].empty())
+                if (auto* prior = chase (i, start))
+                {
+                    send (*prior, prior->value, 0.0);
+                    e = prior;
+                }
+
+        }
+
+        if (! playing || time.isEmpty() || beats.isEmpty())
+            return;
+
+        const auto secondsPerBeat = time.getLength().inSeconds() / beats.getLength().inBeats();
+        auto relativeTime = [&] (const Gesture& e)
+        {
+            return std::max (0.0, e.beat >= 0.0 ? (e.beat - beats.getStart().inBeats()) * secondsPerBeat
+                                                 : e.local - (start.inSeconds() - e.start));
+        };
+
+        auto first = std::lower_bound (events.begin(), events.end(), start,
+                                       [] (const Gesture& e, TimePosition t) { return e.at < t; });
+
+        for (; first != events.end() && first->at < time.getEnd(); ++first)
+        {
+            const auto& e = *first;
+            auto& owner = held[(size_t) e.lane];
+
+            if (e.value < 0)
+            {
+                if (owner != nullptr && owner->input == e.input)
+                {
+                    send (*owner, 0, owner->at == e.at ? relativeTime (*owner) : (e.at - start).inSeconds());
+                    owner = nullptr;
+                }
+
+                continue;
+            }
+
+            if (e.level.isMute())
+                continue;
+
+            send (e, e.value, relativeTime (e));
+            owner = e.value >= 64 ? &e : nullptr;
+        }
+    }
+};
+
+static PedalSequences preparePedalSequences (const juce::Array<Clip*>& clips, CombiningNode& node,
+                                             const TrackMuteState& mute, double rate)
+{
+    PedalSequences prepared;
+    std::array<std::vector<midi_clock::Pedal>, 32> lanes;
+    std::map<MidiClip*, juce::MidiMessageSequence> explicitEvents;
+    std::set<std::pair<int, double>> attacks;
+    std::array<bool, 32> shared {};
+
+    for (int i = 0; i < clips.size(); ++i)
+    {
+        auto* clip = dynamic_cast<MidiClip*> (clips.getUnchecked (i));
+
+        if (clip == nullptr || clip->disabled || clip->getMPEMode() || clip->isLooping()
+            || ! clip->edit.getTransport().shouldRepairZeroLengthMidiNotes())
+            continue;
+
+        const auto tb = clip->canUseProxy() ? MidiList::TimeBase::seconds : MidiList::TimeBase::beatsRaw;
+        auto& controllers = explicitEvents[clip];
+        midi_clock::collect (*clip, tb, controllers);
+
+        if (controllers.getNumEvents() == 0)
+            continue;
+
+        for (auto* event : controllers)
+        {
+            auto& m = event->message;
+            const int lane = (m.getChannel() - 1) * 2 + (m.isControllerOfType (66) ? 1 : 0);
+            lanes[(size_t) lane].push_back ({ midi_clock::editTime (*clip, tb, m.getTimeStamp()), clip, i, &m });
+        }
+
+        auto& seq = prepared.clips[clip];
+        seq = clip->getSequence().exportToPlaybackMidiSequence (*clip, tb, false);
+
+        for (auto* event : seq)
+            if (event->message.isNoteOn())
+                attacks.emplace (i, event->message.getTimeStamp());
+    }
+
+    auto plan = std::make_shared<PedalPlayback>();
+    std::map<int, MPESourceID> ids;
+
+    for (size_t lane = 0; lane < lanes.size(); ++lane)
+    {
+        auto& events = lanes[lane];
+        std::stable_sort (events.begin(), events.end());
+
+        if (std::adjacent_find (events.begin(), events.end(), [] (const auto& a, const auto& b)
+            { return a.at == b.at && a.clip != b.clip; }) == events.end())
+            continue;
+
+        std::map<int, TimePosition> releases;
+
+        for (const auto& event : events)
+        {
+            auto& end = releases[event.input];
+            end = std::max (end, std::max (event.at, event.clip->getPosition().getEnd()
+                                                     - TimeDuration::fromSeconds (0.75 / rate)));
+        }
+
+        // Keep unusually dense lanes on native clip playback rather than
+        // introducing an unlimited number of history lookups on a seek.
+        if (releases.size() > PedalPlayback::maxSourcesPerLane)
+            continue;
+
+        shared[lane] = true;
+        prepared.managedPedals |= uint32_t (1) << lane;
+
+        for (auto a = events.begin(); a != events.end();)
+        {
+            auto b = std::find_if (a, events.end(), [a] (const auto& e) { return e.at != a->at; });
+            auto anchor = std::find_if (a, b, [&] (const auto& e)
+                                        { return attacks.count ({ e.input, e.local->getTimeStamp() }) != 0; });
+
+            if (anchor == b)
+                anchor = std::prev (b);
+
+            const auto local = anchor->local->getTimeStamp();
+            const auto beat = anchor->clip->canUseProxy() ? -1.0 : local + anchor->clip->getContentStartBeat().inBeats();
+            const auto start = anchor->clip->getPosition().getStart().inSeconds();
+
+            for (auto p = a; p != b; ++p)
+            {
+                auto* clip = static_cast<MidiClip*> (clips.getUnchecked (p->input));
+
+                if (ids.find (p->input) == ids.end())
+                    ids.emplace (p->input, createUniqueMPESourceID());
+
+                const auto id = ids.at (p->input);
+                plan->events.push_back ({ p->at, beat, start, local, (int) lane, p->input,
+                                          p->local->getControllerValue(), clip->getLiveClipLevel(), id });
+
+            }
+
+            a = b;
+        }
+
+        for (const auto& [input, at] : releases)
+            plan->events.push_back ({ at, -1.0, 0.0, 0.0, (int) lane, input, -1, {}, ids.at (input) });
+    }
+
+    if (plan->events.empty())
+        return prepared;
+
+    std::stable_sort (plan->events.begin(), plan->events.end(), [&clips] (const auto& a, const auto& b)
+    {
+        if (a.at != b.at) return a.at < b.at;
+        // Finish all tied gestures before checking who still owns a release.
+        if ((a.value < 0) != (b.value < 0)) return b.value < 0;
+        auto sa = clips.getUnchecked (a.input)->getPosition().getStart();
+        auto sb = clips.getUnchecked (b.input)->getPosition().getStart();
+        return sa == sb ? a.input > b.input : sa < sb;
+    });
+
+    for (auto& entry : prepared.clips)
+    {
+        auto& seq = entry.second;
+
+        for (int i = seq.getNumEvents(); --i >= 0;)
+        {
+            const auto& m = seq.getEventPointer (i)->message;
+
+            if ((m.isControllerOfType (64) || m.isControllerOfType (66))
+                && shared[(size_t) ((m.getChannel() - 1) * 2 + (m.isControllerOfType (66) ? 1 : 0))])
+                seq.deleteEvent (i, false);
+        }
+    }
+
+    plan->index();
+    node.setPedalPlayback ((int) plan->events.size() + 64,
+                          [plan, &mute] (MidiMessageArray& out, TimeRange t, BeatRange b, bool continuous, bool playing)
+                          {
+                              plan->render (out, t, b, continuous, playing && (mute.shouldTrackBeAudible() || mute.shouldTrackMidiBeProcessed()));
+                          });
+    return prepared;
+}
+
 std::unique_ptr<tracktion::graph::Node> createNodeForMidiClip (MidiClip& clip, const TrackMuteState& trackMuteState,
-                                                               const CreateNodeParams& params, ClipRole role)
+                                                               const CreateNodeParams& params, ClipRole role, PedalSequences* prepared)
 {
     CRASH_TRACER
     const bool generateMPE = clip.getMPEMode();
     const auto timeBase = clip.canUseProxy() ? MidiList::TimeBase::seconds
                                              : MidiList::TimeBase::beatsRaw;
 
+    auto playbackSequence = [&]
+    {
+        if (prepared != nullptr)
+            if (auto it = prepared->clips.find (&clip); it != prepared->clips.end())
+                return std::move (it->second);
+
+        auto& source = timeBase == MidiList::TimeBase::beatsRaw ? clip.getSequence() : clip.getSequenceLooped();
+        return source.exportToPlaybackMidiSequence (clip, timeBase, generateMPE);
+    };
+
     const auto channels = generateMPE ? juce::Range<int> (2, 15)
                                       : juce::Range<int>::withStartAndLength (clip.getMidiChannel().getChannelNumber(), 1);
+
+    const bool bounded = role == ClipRole::arranger && ! generateMPE && ! clip.isLooping()
+                         && clip.edit.getTransport().shouldRepairZeroLengthMidiNotes();
+
+    // The combiner owns both explicit gestures and releases on these lanes.
+    const auto managedPedals = bounded && prepared != nullptr ? prepared->managedPedals : 0;
+
+    // Reserve scheduling room only for an audible repair. Export bounds
+    // its off by the next owner and all other events by the real trim.
+    auto playbackEnd = clip.getEditTimeRange().getEnd();
+    auto playbackEndBeat = clip.getEndBeat();
+
+    if (bounded)
+    {
+        const auto trim = clip.getContentBeatAtTime (clip.getPosition().getEnd());
+
+        for (auto* note : clip.getSequence().getNotes())
+            if (! note->isMute() && note->getEndBeat() > trim && note->getStartBeat() < trim
+                && note->state.hasProperty ("repairedReleaseLength")
+                && double (note->state["repairedReleaseLength"]) == note->getLengthBeats().inBeats())
+            {
+                const auto rate = clip.edit.engine.getDeviceManager().getSampleRate();
+                const auto margin = TimeDuration::fromSamples (2, rate > 0.0 ? rate : 44100.0);
+                playbackEnd = std::max (playbackEnd, clip.getTimeOfContentBeat (note->getEndBeat()) + margin);
+                playbackEndBeat = clip.edit.tempoSequence.toBeats (playbackEnd);
+            }
+    }
 
     if (timeBase == MidiList::TimeBase::beatsRaw)
     {
         std::vector<juce::MidiMessageSequence> sequences;
-        sequences.emplace_back (clip.getSequence().exportToPlaybackMidiSequence (clip, timeBase, generateMPE));
+        sequences.emplace_back (playbackSequence());
         const auto clipBeatRange = role == ClipRole::launcher ? BeatRange (0_bp, BeatPosition::fromBeats (std::numeric_limits<double>::max()))
-                                                              : BeatRange (clip.getStartBeat(), clip.getEndBeat());
+                                                              : BeatRange (clip.getStartBeat(), playbackEndBeat);
 
         return graph::makeNode<LoopingMidiNode> (std::move (sequences),
                                                  channels,
@@ -700,16 +1028,17 @@ std::unique_ptr<tracktion::graph::Node> createNodeForMidiClip (MidiClip& clip, c
                                                          return ! trackMuteState.shouldTrackMidiBeProcessed();
 
                                                      return false;
-                                                 });
+                                                 },
+                                                 bounded, managedPedals);
     }
 
     // Use looped sequence in seconds time base
     assert (role != ClipRole::launcher);
     const auto clipTimeRange = clip.getEditTimeRange();
-    const juce::Range<double> editTimeRange { clipTimeRange.getStart().inSeconds(), clipTimeRange.getEnd().inSeconds() };
+    const juce::Range<double> editTimeRange { clipTimeRange.getStart().inSeconds(), playbackEnd.inSeconds() };
 
     std::vector<juce::MidiMessageSequence> sequences;
-    sequences.emplace_back (clip.getSequenceLooped().exportToPlaybackMidiSequence (clip, timeBase, generateMPE));
+    sequences.emplace_back (playbackSequence());
 
     return graph::makeNode<MidiNode> (std::move (sequences),
                                       timeBase,
@@ -725,7 +1054,7 @@ std::unique_ptr<tracktion::graph::Node> createNodeForMidiClip (MidiClip& clip, c
                                               return ! trackMuteState.shouldTrackMidiBeProcessed();
 
                                           return false;
-                                      });
+                                      }, managedPedals, bounded);
 }
 
 std::unique_ptr<tracktion::graph::Node> createNodeForStepClip (StepClip& clip, const TrackMuteState& trackMuteState,
@@ -871,7 +1200,7 @@ std::unique_ptr<tracktion::graph::Node> createNodeForContainerClip (ContainerCli
 }
 
 std::unique_ptr<tracktion::graph::Node> createNodeForClip (Clip& clip, const TrackMuteState& trackMuteState,
-                                                           const CreateNodeParams& params, ClipRole role)
+                                                           const CreateNodeParams& params, ClipRole role, PedalSequences* prepared = nullptr)
 {
     if (clip.disabled)
         return {};
@@ -884,7 +1213,7 @@ std::unique_ptr<tracktion::graph::Node> createNodeForClip (Clip& clip, const Tra
         return createNodeForAudioClip (*audioClip, false, params, role);
 
     if (auto midiClip = dynamic_cast<MidiClip*> (&clip))
-        return createNodeForMidiClip (*midiClip, trackMuteState, params, role);
+        return createNodeForMidiClip (*midiClip, trackMuteState, params, role, prepared);
 
     if (auto stepClip = dynamic_cast<StepClip*> (&clip))
         return createNodeForStepClip (*stepClip, trackMuteState, params, role);
@@ -944,11 +1273,11 @@ std::unique_ptr<tracktion::graph::Node> createNodeForClips (EditItemID trackID, 
     }
 
     auto combiner = std::make_unique<CombiningNode> (trackID, params.processState);
+    auto prepared = params.allowedClips == nullptr ? preparePedalSequences (clips, *combiner, trackMuteState, params.sampleRate) : PedalSequences{};
 
-    // Use a CombiningNode for most clips
     for (auto clip : clips)
         if (params.allowedClips == nullptr || params.allowedClips->contains (clip))
-            if (auto clipNode = createNodeForClip (*clip, trackMuteState, params, ClipRole::arranger))
+            if (auto clipNode = createNodeForClip (*clip, trackMuteState, params, ClipRole::arranger, &prepared))
                 combiner->addInput (std::move (clipNode), clip->getPosition().time);
 
     return combiner;

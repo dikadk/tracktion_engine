@@ -78,9 +78,23 @@ namespace MidiNodeHelpers
         }
     }
 
+    // A clip losing its notes must not release another clip's held pedal.
+    // For scheduled lanes only the combining node knows the current owner.
+    inline void resetPedals (MidiMessageArray& destination, MPESourceID source, int channel,
+                             double time, uint32_t managedPedals)
+    {
+        const auto mask = managedPedals >> (2 * (channel - 1));
+
+        if ((mask & 2u) == 0)
+            destination.addMidiMessage (juce::MidiMessage::controllerEvent (channel, 66, 0), time, source);
+
+        if ((mask & 1u) == 0)
+            destination.addMidiMessage (juce::MidiMessage::controllerEvent (channel, 64, 0), time, source);
+    }
+
     inline void createNoteOffs (MidiMessageArray& destination, const juce::MidiMessageSequence& sourceSequence,
                                 MPESourceID midiSourceID,
-                                double time, double midiTimeOffset, bool isPlaying)
+                                double time, double midiTimeOffset, bool isPlaying, uint32_t managedPedals = 0)
     {
         int activeChannels = 0;
 
@@ -108,8 +122,7 @@ namespace MidiNodeHelpers
         {
             if ((activeChannels & (1 << i)) != 0)
             {
-                destination.addMidiMessage (juce::MidiMessage::controllerEvent (i, 66 /* sustain pedal off */, 0), midiTimeOffset, midiSourceID);
-                destination.addMidiMessage (juce::MidiMessage::controllerEvent (i, 64 /* hold pedal off */, 0), midiTimeOffset, midiSourceID);
+                resetPedals (destination, midiSourceID, i, midiTimeOffset, isPlaying ? managedPedals : 0);
 
                 // NB: Some buggy plugins seem to fail to respond to note-ons if they are preceded
                 // by an all-notes-off, so avoid this while playing.
@@ -129,7 +142,7 @@ namespace MidiNodeHelpers
     inline void createNoteOffs (ActiveNoteList& activeNoteList,
                                 MidiMessageArray& destination,
                                 MPESourceID midiSourceID,
-                                double midiTimeOffset, bool isPlaying)
+                                double midiTimeOffset, bool isPlaying, uint32_t managedPedals = 0)
     {
         int activeChannels = 0;
 
@@ -146,8 +159,7 @@ namespace MidiNodeHelpers
         {
             if ((activeChannels & (1 << i)) != 0)
             {
-                destination.addMidiMessage (juce::MidiMessage::controllerEvent (i, 66 /* sustain pedal off */, 0), midiTimeOffset, midiSourceID);
-                destination.addMidiMessage (juce::MidiMessage::controllerEvent (i, 64 /* hold pedal off */, 0), midiTimeOffset, midiSourceID);
+                resetPedals (destination, midiSourceID, i, midiTimeOffset, isPlaying ? managedPedals : 0);
 
                 // NB: Some buggy plugins seem to fail to respond to note-ons if they are preceded
                 // by an all-notes-off, so avoid this while playing.

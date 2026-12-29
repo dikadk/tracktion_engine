@@ -8,6 +8,8 @@
     Tracktion Engine uses a GPL/commercial licence - see LICENCE.md for details.
 */
 
+#include "tracktion_MidiClock.h"
+
 namespace tracktion { inline namespace engine
 {
 
@@ -340,42 +342,316 @@ static void addExpressiveNoteToSequence (juce::MidiMessageSequence& seq, const M
 }
 
 //==============================================================================
+// A duration edit cancels the exception. Copies and source shifts carry
+// the release with the note without changing the clip's playback window.
+static bool hasRepairedRelease (const MidiNote& note)
+{
+    return note.state.hasProperty ("repairedReleaseLength")
+        && double (note.state["repairedReleaseLength"]) == note.getLengthBeats().inBeats();
+}
+
+static bool isSilentMidiNote (const MidiNote& note)
+{
+    return note.isMute() || note.getLengthBeats() <= BeatDuration::fromBeats (0.00001);
+}
+
+static TimePosition lastReleaseTime (const MidiClip& clip)
+{
+    const auto rate = clip.edit.engine.getDeviceManager().getSampleRate();
+    return clip.getPosition().getEnd() - TimeDuration::fromSeconds (0.75 / (rate > 0.0 ? rate : 44100.0));
+}
+
+static double releaseBoundary (const MidiClip& clip, MidiList::TimeBase tb)
+{
+    const auto pos = clip.getPosition();
+    const auto t = lastReleaseTime (clip);
+
+    if (tb == MidiList::TimeBase::beatsRaw)
+        return clip.getContentBeatAtTime (t).inBeats();
+
+    if (tb == MidiList::TimeBase::beats)
+        return (clip.edit.tempoSequence.toBeats (t) - clip.getStartBeat()).inBeats();
+
+    return (t - pos.getStart()).inSeconds();
+}
+
+// Calculate once during export. Only crossing repairs and outstanding pedals
+// need to consult peers. Ordinary notes retain their own playback edges.
+struct ReleasePlan
+{
+    std::map<const MidiNote*, TimePosition> ends;
+
+    bool suppressed (const MidiClip& clip, const MidiNote& note) const
+    {
+        auto it = ends.find (&note);
+        return it != ends.end() && it->second <= note.getEditStartTime (clip);
+    }
+};
+
+// Build the same chronological stream for every participating export. Never
+// let an attack rejected by a previous owner become an owner itself.
+struct ReleaseAttack
+{
+    const MidiClip* clip;
+    const MidiNote* note;
+    TimePosition on, off;
+    bool repair;
+};
+
+static void resolveAttacks (const MidiClip& clip, std::vector<ReleaseAttack>& events, ReleasePlan& plan)
+{
+    std::stable_sort (events.begin(), events.end(), [] (const auto& a, const auto& b)
+    {
+        if (a.on != b.on) return a.on < b.on;
+        if (a.repair != b.repair) return ! a.repair;
+        return a.clip->itemID < b.clip->itemID;
+    });
+
+    const ReleaseAttack* active = nullptr;
+
+    for (auto& attack : events)
+    {
+        // Compare at full precision. A raw off can follow the new attack
+        // within the same sample. A same-list retrigger replaces its gate.
+        if (active && active->off > attack.on && active->clip != attack.clip)
+        {
+            if (attack.repair)
+            {
+                if (attack.clip == &clip)
+                    plan.ends[attack.note] = attack.note->getEditStartTime (clip);
+
+                continue;
+            }
+
+            if (active->clip == &clip && active->repair)
+                plan.ends[active->note] = attack.on;
+        }
+
+        active = &attack;
+    }
+}
+
+static void resolvePedal (const MidiClip& clip, MidiList::TimeBase tb, int type, std::vector<midi_clock::Pedal>& events,
+                          juce::MidiMessageSequence& controllers)
+{
+    std::stable_sort (events.begin(), events.end());
+
+    // A clip only clears its own still-effective press. A later up or
+    // another clip's press, including a simultaneous one, supersedes it.
+    if (! events.empty())
+        if (auto* m = events.back().local; m && m->getControllerValue() >= 64)
+        {
+            auto limit = releaseBoundary (clip, tb);
+            // A loop can be set after export. Seconds nodes reserve the
+            // final sample, so keep synthetic ups clear of it in all modes.
+            if (tb == MidiList::TimeBase::seconds)
+            {
+                const auto rate = clip.edit.engine.getDeviceManager().getSampleRate();
+                limit -= 0.5 / (rate > 0.0 ? rate : 44100.0);
+            }
+
+            controllers.addEvent (juce::MidiMessage::controllerEvent (clip.getMidiChannel().getChannelNumber(), type, 0),
+                                  std::max (m->getTimeStamp(), limit));
+        }
+}
+
+static ReleasePlan planReleases (const MidiClip& clip, const MidiList& list, MidiList::TimeBase tb,
+                                 juce::MidiMessageSequence& controllers)
+{
+    ReleasePlan plan;
+    const auto trim = clip.getPosition().getEnd();
+    const auto trimBeat = clip.getContentBeatAtTime (trim);
+    auto last = trim;
+    std::map<int, std::vector<ReleaseAttack>> keys;
+    std::map<int, std::vector<midi_clock::Pedal>> pedals;
+
+    for (auto* n : list.getNotes())
+        if (n->getEndBeat() > trimBeat && n->getStartBeat() < trimBeat && hasRepairedRelease (*n) && ! isSilentMidiNote (*n))
+        {
+            keys[n->getNoteNumber()];
+            last = std::max (last, n->getEditEndTime (clip));
+        }
+
+    for (auto* event : controllers)
+        if (event->message.isControllerOfType (64) || event->message.isControllerOfType (66))
+            pedals[event->message.getControllerNumber()];
+
+    if (keys.empty() && pedals.empty())
+        return plan;
+
+    // Prefix maxima locate a crossing repair's first clip boundary without
+    // scanning the track again for each note.
+    std::map<TimePosition, TimePosition> ranges;
+    std::vector<const MidiClip*> inputs;
+
+    if (auto* track = clip.getAudioTrack())
+        for (auto* item : track->getClips())
+            if (auto* c = dynamic_cast<MidiClip*> (item))
+            {
+                if (c->isMuted() || c->disabled || c->getPosition().getStart() >= last)
+                    continue;
+
+                auto pos = c->getPosition();
+                auto& end = ranges[pos.getStart()];
+                end = std::max (end, pos.getEnd());
+
+                if (c->getMidiChannel() == clip.getMidiChannel() && ! c->getMPEMode() && ! c->isLooping())
+                    inputs.push_back (c);
+            }
+
+    if (std::find (inputs.begin(), inputs.end(), &clip) == inputs.end())
+        inputs.push_back (&clip);
+
+    TimePosition furthest;
+
+    for (auto& range : ranges)
+        range.second = furthest = std::max (furthest, range.second);
+
+    for (int i = 0; i < (int) inputs.size(); ++i)
+    {
+        const auto& source = *inputs[(size_t) i];
+        const bool own = &source == &clip;
+        const auto& sequence = own ? list : source.getSequence();
+        const auto pos = source.getPosition();
+        const auto end = pos.getEnd();
+        const bool seconds = own ? tb == MidiList::TimeBase::seconds : source.canUseProxy();
+
+        if (own)
+        {
+            for (auto* event : controllers)
+            {
+                auto& m = event->message;
+
+                if (! m.isControllerOfType (64) && ! m.isControllerOfType (66))
+                    continue;
+
+                const auto when = midi_clock::editTime (source, tb, m.getTimeStamp());
+                pedals[m.getControllerNumber()].push_back ({ when, &source, i, &m });
+            }
+        }
+        else if (! pedals.empty() && pos.getStart() < trim && end > clip.getPosition().getStart())
+        {
+            for (auto* e : sequence.getControllerEvents())
+            {
+                auto it = pedals.find (e->getType());
+
+                if (it == pedals.end())
+                    continue;
+
+                const auto when = std::max (pos.getStart(), e->getEditTime (source));
+
+                if (when < end && when < trim)
+                    it->second.push_back ({ when, &source, i, nullptr });
+            }
+        }
+
+        if (keys.empty())
+            continue;
+
+        auto boundary = last;
+        const auto next = ranges.lower_bound (end);
+
+        if (next != ranges.begin() && std::prev (next)->second > end)
+            boundary = end;
+        else if (next != ranges.end())
+            boundary = next->first;
+
+        const auto* selected = source.getSelectedEvents();
+        const auto rawLimit = lastReleaseTime (source);
+        auto* groove = source.edit.engine.getGrooveTemplateManager().getTemplateByName (source.getGrooveTemplate());
+
+        if (groove && groove->isEmpty())
+            groove = nullptr;
+
+        for (auto* n : sequence.getNotes())
+        {
+            auto it = keys.find (n->getNoteNumber());
+
+            if (it == keys.end() || isSilentMidiNote (*n) || (selected && ! selected->isSelected (n)))
+                continue;
+
+            const auto on = std::max (pos.getStart(), seconds
+                ? pos.getStart() + toDuration (n->getPlaybackTime (MidiNote::startEdge, source, groove))
+                : source.getTimeOfContentBeat (n->getStartBeat()));
+
+            if (on >= end || on >= last)
+                continue;
+
+            const bool repair = hasRepairedRelease (*n) && n->getEditEndTime (source) > end;
+            const auto off = repair ? std::min (boundary, n->getEditEndTime (source) - TimeDuration::fromSeconds (seconds ? 0.0001 : 0.0))
+                           : seconds ? pos.getStart() + toDuration (n->getPlaybackTime (MidiNote::endEdge, source, groove))
+                           : std::min (source.getTimeOfContentBeat (n->getEndBeat()), rawLimit);
+
+            if (repair && own)
+                plan.ends[n] = std::min (boundary, n->getEditEndTime (source));
+
+            if (off > on)
+                it->second.push_back ({ &source, n, on, off, repair });
+        }
+    }
+
+    for (auto& key : keys)
+        resolveAttacks (clip, key.second, plan);
+
+    for (auto& pedal : pedals)
+        resolvePedal (clip, tb, pedal.first, pedal.second, controllers);
+
+    return plan;
+}
+
+static double playbackNoteEdge (const MidiNote& note, MidiNote::NoteEdge edge, const MidiClip& clip,
+                                MidiList::TimeBase tb, const GrooveTemplate* grooveTemplate, const ReleasePlan& plan)
+{
+    if (edge == MidiNote::endEdge)
+    {
+        auto it = plan.ends.find (&note);
+
+        if (it != plan.ends.end())
+        {
+            const auto pos = clip.getPosition();
+            const auto limit = it->second;
+
+            if (tb == MidiList::TimeBase::seconds)
+                return std::min ((limit - pos.getStart()).inSeconds(),
+                                 (note.getEditEndTime (clip) - pos.getStart()).inSeconds() - 0.0001);
+
+            if (tb == MidiList::TimeBase::beats)
+                return std::min ((clip.edit.tempoSequence.toBeats (limit) - clip.getStartBeat()).inBeats(),
+                                 (note.getQuantisedEndBeat (clip) - clip.getContentBeatAtTime (pos.getStart())).inBeats() - 0.00001);
+
+            return clip.getContentBeatAtTime (limit).inBeats();
+        }
+    }
+
+    switch (tb)
+    {
+        case MidiList::TimeBase::beatsRaw:  return edge == MidiNote::startEdge ? note.getStartBeat().inBeats() : note.getEndBeat().inBeats();
+        case MidiList::TimeBase::beats:     return note.getPlaybackBeats (edge, clip, grooveTemplate).inBeats();
+        case MidiList::TimeBase::seconds:   [[ fallthrough ]];
+        default:                            return note.getPlaybackTime (edge, clip, grooveTemplate).inSeconds();
+    }
+}
+
 static void addToSequence (juce::MidiMessageSequence& seq, const MidiClip& clip, MidiList::TimeBase tb,
-                           const MidiNote& note, int channelNumber, bool addNoteUp,
+                           const MidiNote& note, int channelNumber, bool addNoteUp, double rawReleaseLimit, const ReleasePlan& plan,
                            const GrooveTemplate* grooveTemplate)
 {
     jassert (channelNumber < 17); // SysEx?
 
-    if (note.isMute() || note.getLengthBeats() <= BeatDuration::fromBeats (0.00001))
+    if (isSilentMidiNote (note))
         return;
 
-    const auto downTime = [&]
-    {
-        switch (tb)
-        {
-            case MidiList::TimeBase::beatsRaw:  return note.getStartBeat().inBeats();
-            case MidiList::TimeBase::beats:     return note.getPlaybackBeats (MidiNote::startEdge, clip, grooveTemplate).inBeats();
-            case MidiList::TimeBase::seconds:   [[ fallthrough ]];
-            default:                            return note.getPlaybackTime (MidiNote::startEdge, clip, grooveTemplate).inSeconds();
-        }
-    }();
-
+    const auto downTime = playbackNoteEdge (note, MidiNote::startEdge, clip, tb, grooveTemplate, plan);
     auto velocity = (uint8_t) note.getVelocity();
     int noteNumber = note.getNoteNumber();
 
     if (addNoteUp)
     {
         // nudge the note-up backwards just a bit to make sure the ordering is correct
-        const auto upTime = [&]
-        {
-            switch (tb)
-            {
-                case MidiList::TimeBase::beatsRaw:  return note.getEndBeat().inBeats();
-                case MidiList::TimeBase::beats:     return note.getPlaybackBeats (MidiNote::endEdge, clip, grooveTemplate).inBeats();
-                case MidiList::TimeBase::seconds:   [[ fallthrough ]];
-                default:                            return note.getPlaybackTime (MidiNote::endEdge, clip, grooveTemplate).inSeconds();
-            }
-        }();
+        auto upTime = playbackNoteEdge (note, MidiNote::endEdge, clip, tb, grooveTemplate, plan);
+
+        if (upTime > rawReleaseLimit && ! hasRepairedRelease (note))
+            upTime = std::max (std::nextafter (downTime, upTime), rawReleaseLimit);
 
         if (upTime > downTime && upTime > 0.0)
         {
@@ -442,6 +718,15 @@ static void addToSequence (juce::MidiMessageSequence& seq, const MidiClip& clip,
             jassertfalse;
             break;
     }
+}
+
+void midi_clock::collect (MidiClip& clip, MidiList::TimeBase tb, juce::MidiMessageSequence& out)
+{
+    const auto range = clip.getPosition().time;
+
+    for (auto* e : clip.getSequence().getControllerEvents())
+        if ((e->getType() == 64 || e->getType() == 66) && range.contains (e->getEditTime (clip)))
+            addToSequence (out, clip, tb, *e, clip.getMidiChannel().getChannelNumber());
 }
 
 static void addToSequence (juce::MidiMessageSequence& seq, const MidiClip& clip, MidiList::TimeBase tb, const MidiSysexEvent& sysex)
@@ -763,6 +1048,7 @@ void MidiNote::setStartAndLength (BeatPosition newStartBeat, BeatDuration newLen
     if (lengthInBeats != newLengthInBeats)
     {
         state.setProperty (IDs::l, newLengthInBeats.inBeats(), undoManager);
+        state.removeProperty ("repairedReleaseLength", undoManager);
         lengthInBeats = newLengthInBeats;
     }
 }
@@ -1920,6 +2206,26 @@ juce::MidiMessageSequence MidiList::createDefaultPlaybackMidiSequence (const Mid
     if (grooveTemplate != nullptr && grooveTemplate->isEmpty())
         grooveTemplate = nullptr;
 
+    const auto bounded = ! generateMPE && clip.getClipSlot() == nullptr && ! clip.isLooping()
+                         && clip.edit.getTransport().shouldRepairZeroLengthMidiNotes();
+    auto rawReleaseLimit = std::numeric_limits<double>::max();
+
+    if (bounded)
+    {
+        const auto trim = clip.getContentBeatAtTime (clip.getPosition().getEnd());
+
+        // Keep hidden events out of both playback and overlap decisions.
+        if ((! clip.getQuantisation().isEnabled() && grooveTemplate == nullptr)
+            || std::any_of (notes.begin(), notes.end(), [trim] (auto* n)
+                { return n->getStartBeat() < trim && n->getEndBeat() > trim && hasRepairedRelease (*n); }))
+        {
+            lastNoteBeat = std::min (lastNoteBeat, trim - 0.000000001_bd);
+
+            if (timeBase == TimeBase::beatsRaw)
+                rawReleaseLimit = releaseBoundary (clip, timeBase);
+        }
+    }
+
     // Do controllers first in case they send and program or bank change messages
     auto& controllerEvents = list.getControllerEvents();
 
@@ -1951,6 +2257,8 @@ juce::MidiMessageSequence MidiList::createDefaultPlaybackMidiSequence (const Mid
             addToSequence (destSequence, clip, timeBase, *e, channelNumber);
     }
 
+    const auto plan = bounded ? planReleases (clip, list, timeBase, destSequence) : ReleasePlan{};
+
     // Then the note events
     if (! generateMPE)
     {
@@ -1958,7 +2266,8 @@ juce::MidiMessageSequence MidiList::createDefaultPlaybackMidiSequence (const Mid
         {
             auto& note = *notes.getUnchecked (i);
 
-            if (selectedEvents != nullptr && ! selectedEvents->isSelected (&note))
+            if ((selectedEvents != nullptr && ! selectedEvents->isSelected (&note))
+                || (bounded && plan.suppressed (clip, note)))
                 continue;
 
             // check for subsequent overlaps
@@ -1981,13 +2290,27 @@ juce::MidiMessageSequence MidiList::createDefaultPlaybackMidiSequence (const Mid
 
                 if (note2.getNoteNumber() == noteNum)
                 {
+                    // Only an emitted retrigger can take over the release.
+                    // Keep the legacy overlap policy outside participating edits.
+                    if (clip.edit.getTransport().shouldRepairZeroLengthMidiNotes())
+                    {
+                        if (isSilentMidiNote (note2) || (bounded && plan.suppressed (clip, note2))
+                            || (selectedEvents != nullptr && ! selectedEvents->isSelected (&note2)))
+                            continue;
+
+                        const auto up = playbackNoteEdge (note2, MidiNote::endEdge, clip, timeBase, grooveTemplate, plan);
+
+                        if (up <= 0.0 || up <= playbackNoteEdge (note2, MidiNote::startEdge, clip, timeBase, grooveTemplate, plan))
+                            continue;
+                    }
+
                     useNoteUp = false;
                     break;
                 }
             }
 
             if (thisNoteEnd > firstNoteBeat)
-                addToSequence (destSequence, clip, timeBase, note, channelNumber, useNoteUp, grooveTemplate);
+                addToSequence (destSequence, clip, timeBase, note, channelNumber, useNoteUp, rawReleaseLimit, plan, grooveTemplate);
         }
     }
     else

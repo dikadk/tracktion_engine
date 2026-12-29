@@ -26,7 +26,10 @@ public:
               LiveClipLevel,
               ProcessState&,
               EditItemID,
-              std::function<bool()> shouldBeMutedDelegate = nullptr);
+              std::function<bool()> shouldBeMutedDelegate = nullptr, uint32_t managedPedals = 0,
+              bool releaseOnSeek = false);
+
+    bool releasesNotesOnSeek() const noexcept { return releaseOnSeek; }
 
     tracktion::graph::NodeProperties getNodeProperties() override;
     void prepareToPlay (const tracktion::graph::PlaybackInitialisationInfo&) override;
@@ -45,6 +48,8 @@ private:
     LiveClipLevel clipLevel;
     EditItemID editItemID;
     std::function<bool()> shouldBeMutedDelegate = nullptr;
+    const uint32_t managedPedals;
+    const bool releaseOnSeek;
 
     double sampleRate = 44100.0;
     int currentIndex = 0;

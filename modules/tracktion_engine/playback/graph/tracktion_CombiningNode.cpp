@@ -85,7 +85,38 @@ struct CombiningNode::TimedNode
        #endif
     }
 
-    void process (ProcessContext& pc)
+    // Each eligible seconds clip emits on one channel. A slot is the
+    // one-based index of this source's note in the combiner's active set.
+    std::unique_ptr<std::array<size_t, 128>> seekSlots;
+
+    void remember (const MidiMessageArray& midi, std::vector<SeekNote>& sounding)
+    {
+        for (const auto& m : midi)
+        {
+            if (! m.isNoteOnOrOff() || ! juce::isPositiveAndBelow (m.getNoteNumber(), 128))
+                continue;
+
+            auto& slot = (*seekSlots)[(size_t) m.getNoteNumber()];
+
+            if (m.isNoteOn())
+            {
+                if (slot == 0)
+                {
+                    sounding.push_back ({ &slot, m.mpeSourceID, m.getChannel(), m.getNoteNumber() });
+                    slot = sounding.size();
+                }
+            }
+            else if (slot != 0)
+            {
+                sounding[slot - 1] = sounding.back();
+                *sounding.back().slot = slot;
+                sounding.pop_back();
+                slot = 0;
+            }
+        }
+    }
+
+    void process (ProcessContext& pc, std::vector<SeekNote>& sounding)
     {
        #if JUCE_DEBUG
         jassert (hasPrefetched);
@@ -103,6 +134,9 @@ struct CombiningNode::TimedNode
         if (numChannelsToAdd > 0)
             add (pc.buffers.audio.getFirstChannels (numChannelsToAdd),
                  nodeOutput.audio.getFirstChannels (numChannelsToAdd));
+
+        if (seekSlots != nullptr)
+            remember (nodeOutput.midi, sounding);
 
         pc.buffers.midi.mergeFrom (nodeOutput.midi);
 
@@ -144,6 +178,13 @@ CombiningNode::CombiningNode (EditItemID id, ProcessState& ps)
 
 CombiningNode::~CombiningNode() {}
 
+void CombiningNode::setPedalPlayback (int maxEvents, PedalPlayback render)
+{
+    renderPedals = std::move (render);
+    pedalCapacity = maxEvents;
+    transferStorage = true;
+}
+
 void CombiningNode::addInput (std::unique_ptr<Node> input, TimeRange time)
 {
     jassert (time.getEnd() <= Edit::getMaximumEditEnd());
@@ -180,7 +221,14 @@ void CombiningNode::addInput (std::unique_ptr<Node> input, BeatRange beatRange)
    #endif
 
     beatRange = BeatRange (beatRange.getStart(), beatRange.getLength() + combining_node_utils::decayTimeAllowance);
+    auto* midi = dynamic_cast<MidiNode*> (input.get());
     auto tan = inputs.insert (i, new TimedNode (std::move (input), beatRange));
+
+    if (midi != nullptr && midi->releasesNotesOnSeek())
+    {
+        tan->seekSlots = std::make_unique<std::array<size_t, 128>>();
+        seekCapacity += (int) tan->seekSlots->size();
+    }
 
     // add the node to any groups it's near to.
     const auto& ts = *getProcessState().getTempoSequence();
@@ -255,6 +303,12 @@ void CombiningNode::prepareToPlay (const tracktion::graph::PlaybackInitialisatio
             isReadyToProcessBlock.store (false, std::memory_order_release);
     }
 
+    if (seekCapacity > 0)
+    {
+        sounding.reserve ((size_t) seekCapacity);
+        transferStorage = true;
+    }
+
     // Inspect the old graph to find clips that need to be killed
     if (info.nodeGraphToReplace != nullptr)
     {
@@ -264,6 +318,9 @@ void CombiningNode::prepareToPlay (const tracktion::graph::PlaybackInitialisatio
             queueNoteOffsForClipsNoLongerPresent (*oldNode);
         }
     }
+
+    if (transferStorage)
+        noteOffEventsToSend.reserve (noteOffEventsToSend.size() + pedalCapacity + seekCapacity);
 }
 
 bool CombiningNode::isReadyToProcess()
@@ -302,7 +359,27 @@ void CombiningNode::process (ProcessContext& pc)
     const auto initialEvents = pc.buffers.midi.size();
 
     // Merge any note-offs from clips that have been deleted
-    pc.buffers.midi.mergeFromAndClear (noteOffEventsToSend);
+    // Transfer the graph's reserved storage once, before emitting any
+    // pedals. Do not swap it back out for an empty buffer on the next block.
+    if ((! renderPedals && seekCapacity == 0) || std::exchange (transferStorage, false) || ! noteOffEventsToSend.isEmpty())
+        pc.buffers.midi.mergeFromAndClear (noteOffEventsToSend);
+
+    // A jump can skip a source's entire processing range. Release only
+    // its previously delivered notes, before new pedal chase and attacks.
+    if (! sounding.empty() && ! getPlayHeadState().isContiguousWithPreviousBlock())
+    {
+        for (const auto& note : sounding)
+        {
+            pc.buffers.midi.addMidiMessage (juce::MidiMessage::noteOff (note.channel, note.pitch), 0.0, note.source);
+            *note.slot = 0;
+        }
+
+        sounding.clear();
+    }
+
+    if (renderPedals)
+        renderPedals (pc.buffers.midi, getEditTimeRange(), editBeats,
+                      getPlayHeadState().isContiguousWithPreviousBlock(), getPlayHead().isPlaying());
 
     // Then process the list
     if (auto g = groups[combining_node_utils::timeToGroupIndex (getEditTimeRange().getStart())])
@@ -319,7 +396,7 @@ void CombiningNode::process (ProcessContext& pc)
 
                 // Then process the buffer.
                 // This will use the local buffer for the Nodes in the TimedNode and put the result in pc.buffers
-                tan->process (pc);
+                tan->process (pc, sounding);
             }
         }
     }

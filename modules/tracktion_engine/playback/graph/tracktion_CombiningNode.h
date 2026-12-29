@@ -27,6 +27,9 @@ public:
     ~CombiningNode() override;
 
     //==============================================================================
+    using PedalPlayback = std::function<void (MidiMessageArray&, TimeRange, BeatRange, bool, bool)>;
+    void setPedalPlayback (int maxEvents, PedalPlayback);
+
     /** Adds an input node to be played at a given time range.
 
         The offset is relative to the combining node's zero-time, so the input node's
@@ -73,6 +76,16 @@ private:
     std::atomic<bool> isReadyToProcessBlock { false };
     choc::buffer::ChannelArrayBuffer<float> tempAudioBuffer;
     MidiMessageArray noteOffEventsToSend;
+    PedalPlayback renderPedals;
+    bool transferStorage = false;
+    struct SeekNote
+    {
+        size_t* slot;
+        MPESourceID source;
+        int channel, pitch;
+    };
+    std::vector<SeekNote> sounding;
+    int seekCapacity = 0, pedalCapacity = 0;
 
     tracktion::graph::NodeProperties nodeProperties;
 

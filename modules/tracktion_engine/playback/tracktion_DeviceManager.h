@@ -44,6 +44,11 @@ public:
                           bool mixSettings);
 
     void rescanMidiDeviceList();
+
+    /** Message thread only, before capture. Applies only an explicitly requested
+        MIDI scan. False on re-entry or if another scan was requested meanwhile.
+        All input instances must be resolved again after this call. */
+    bool flushPendingMidiDeviceChanges();
     void rescanWaveDeviceList();
 
     int getMidiDeviceScanIntervalSeconds() const        { return midiRescanIntervalSeconds; }

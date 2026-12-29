@@ -689,6 +689,66 @@ static juce::String getNameForNewClip (ClipOwner& owner)
 }
 
 
+// The ordinary merge pads a real overrun by 100 ms. A repaired off must
+// neither choose a different destination nor uncover material past its trim.
+static bool mergeWithRepairedTail (AudioTrack& track, juce::MidiMessageSequence ms,
+                                   TimePosition origin, double originalEnd,
+                                   MidiList::NoteAutomationType automationType)
+{
+    const auto start = origin + TimeDuration::fromSeconds (ms.getStartTime());
+    const auto end = origin + TimeDuration::fromSeconds (originalEnd);
+    const auto release = origin + TimeDuration::fromSeconds (ms.getEndTime());
+
+    for (auto* c : track.getClips())
+    {
+        auto* clip = dynamic_cast<MidiClip*> (c);
+
+        if (clip == nullptr)
+            continue;
+
+        const auto range = clip->getPosition().time;
+
+        if (! range.overlaps ({ start, end }) && ! range.contains (start))
+            continue;
+
+        if (release <= range.getEnd() || clip->isLooping())
+            return track.mergeInMidiSequence (ms, origin, clip, automationType);
+
+        if (start < range.getStart())
+            clip->extendStart (std::max (0_tp, start - 0.1s));
+
+        if (end > range.getEnd())
+            clip->setEnd (end + 0.1s, true);
+
+        // Import appends events. Only a newly appended note whose off is
+        // past the original performance can need a synthetic release here.
+        auto& state = clip->getSequence().state;
+        const int firstNewEvent = state.getNumChildren();
+        ms.addTimeToMessages (origin.inSeconds());
+        clip->mergeInMidiSequence (ms, automationType);
+
+        const auto trim = clip->getContentBeatAtTime (clip->getPosition().getEnd()).inBeats();
+
+        for (int i = firstNewEvent; i < state.getNumChildren(); ++i)
+        {
+            auto child = state.getChild (i);
+
+            if (! child.hasType (IDs::NOTE))
+                continue;
+
+            const auto onset = double (child[IDs::b]);
+            const auto length = double (child[IDs::l]);
+
+            if (onset < trim && onset + length > trim + 1.0e-9)
+                child.setProperty ("repairedReleaseLength", length, clip->getUndoManager());
+        }
+
+        return true;
+    }
+
+    return false;
+}
+
 Clip* MidiInputDevice::addMidiAsTransaction (Edit& ed, EditItemID targetID,
                                              Clip* takeClip, juce::MidiMessageSequence ms,
                                              TimeRange position, MergeMode merge, MidiChannel midiChannel)
@@ -708,20 +768,55 @@ Clip* MidiInputDevice::addMidiAsTransaction (Edit& ed, EditItemID targetID,
 
     quantisation.applyQuantisationToSequence (ms, ed, position.getStart());
 
+    // A merge may return no new clip. Repair only this transaction's pairs
+    // before choosing a destination, never notes already on the timeline.
+    auto recordedLength = position.getLength();
+    const bool matchedForRepair = track != nullptr && ed.getTransport().shouldRepairZeroLengthMidiNotes();
+
+    const auto originalEnd = matchedForRepair ? ms.getEndTime() : 0.0;
+
+    if (matchedForRepair)
+    {
+        ms.updateMatchedPairs();
+        bool changed = false;
+
+        for (auto* event : ms)
+        {
+            auto* off = event->noteOffObject;
+            if (! event->message.isNoteOn() || off == nullptr
+                || off->message.getTimeStamp() != event->message.getTimeStamp())
+                continue;
+
+            const auto start = position.getStart() + TimeDuration::fromSeconds (event->message.getTimeStamp());
+            const auto end = ed.getTransport().getRepairedMidiNoteEnd (start) - position.getStart();
+            off->message.setTimeStamp (end.inSeconds());
+            recordedLength = std::max (recordedLength, end);
+            changed = true;
+        }
+
+        // Sorting preserves the matched event pointers. Matching again could
+        // give this extended off to a subsequent same-key note instead.
+        if (changed)
+            ms.sort();
+    }
+
     bool needToAddClip = true;
     const auto automationType = recordToNoteAutomation ? MidiList::NoteAutomationType::expression
                                                        : MidiList::NoteAutomationType::none;
 
     if (track)
         if ((merge == MergeMode::optional && mergeRecordings) || merge == MergeMode::always)
-            needToAddClip = ! track->mergeInMidiSequence (ms, position.getStart(), nullptr, automationType);
+            needToAddClip = matchedForRepair && ms.getEndTime() > originalEnd
+                          ? ! mergeWithRepairedTail (*track, ms, position.getStart(), originalEnd, automationType)
+                          : ! track->mergeInMidiSequence (ms, position.getStart(), nullptr, automationType);
 
     if (takeClip != nullptr)
     {
         if (auto midiClip = dynamic_cast<MidiClip*> (takeClip))
         {
             ms.addTimeToMessages (midiClip->getPosition().getStart().inSeconds());
-            ms.updateMatchedPairs();
+            if (! matchedForRepair)
+                ms.updateMatchedPairs();
             midiClip->addTake (ms, automationType);
 
             midiClip->setMidiChannel (midiChannel);
@@ -733,7 +828,8 @@ Clip* MidiInputDevice::addMidiAsTransaction (Edit& ed, EditItemID targetID,
     }
     else if (needToAddClip)
     {
-        ms.updateMatchedPairs();
+        if (! matchedForRepair)
+            ms.updateMatchedPairs();
 
         if ((replaceExistingClips && merge == MergeMode::optional)
             || clipSlot)
@@ -749,7 +845,7 @@ Clip* MidiInputDevice::addMidiAsTransaction (Edit& ed, EditItemID targetID,
             if (track)
             {
                 track->mergeInMidiSequence (std::move (ms), mc->getPosition().getStart(), mc.get(), automationType);
-                mc->setLength (position.getLength(), true); // Reset the length here as it migh thave been changed by mergeInMidiSequence above
+                mc->setLength (recordedLength, true); // Undo merge padding without clipping a repaired note-off.
             }
             else if (clipSlot)
             {
@@ -1148,6 +1244,7 @@ public:
         {
             juce::MidiMessageSequence replaceSequence;
             const auto loopLen = loopRange.getLength();
+            const bool repairPairs = edit.getTransport().shouldRepairZeroLengthMidiNotes();
             const auto maxNumLoops = 2 + (int) ((recordingEnd - recordingStart) / loopLen);
 
             Clip* takeClip = nullptr;
@@ -1167,8 +1264,26 @@ public:
                         double s = m.getTimeStamp();
                         double e = s;
 
-                        if (auto noteOff = recorded.getEventPointer (i)->noteOffObject)
+                        const auto* noteOff = recorded.getEventPointer (i)->noteOffObject;
+
+                        if (noteOff != nullptr)
                             e = noteOff->message.getTimeStamp();
+
+                        // A point has no duration to intersect the loop. Assign it
+                        // once by onset, then repair it in addMidiAsTransaction.
+                        if (repairPairs && noteOff != nullptr && e == s)
+                        {
+                            const auto nextStart = loopRange.getStart() + loopLen * (loopNum + 1);
+
+                            if (s >= thisLoopStart.inSeconds() && s < nextStart.inSeconds())
+                            {
+                                const auto offset = s - thisLoopStart.inSeconds();
+                                loopSequence.addEvent (juce::MidiMessage (m, offset));
+                                loopSequence.addEvent (juce::MidiMessage (noteOff->message, offset));
+                            }
+
+                            continue;
+                        }
 
                         if (e > thisLoopStart.inSeconds() && s < thisLoopEnd)
                         {
